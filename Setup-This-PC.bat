@@ -162,7 +162,11 @@ if (Ask-YesNo 'Install Office Messenger on this PC?') {
             if (Test-Path $cfg) { try { $n = (Get-Content $cfg -Raw | ConvertFrom-Json).Name; if ($n) { $default = $n } } catch {} }
             $name = (Read-Host "  Name others will see in the messenger [Enter = $default]").Trim()
             if (-not $name) { $name = $default }
-            @{ Name = $name } | ConvertTo-Json | Set-Content -LiteralPath $cfg -Encoding UTF8
+            # keep the other settings (Theme, UpdateCheck, AwayMinutes...) when setup runs again
+            $h = [ordered]@{}
+            if (Test-Path $cfg) { try { (Get-Content $cfg -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } } catch {} }
+            $h['Name'] = $name
+            [pscustomobject]$h | ConvertTo-Json | Set-Content -LiteralPath $cfg -Encoding UTF8
             & "$env:SystemRoot\System32\icacls.exe" $cfg /grant "*S-1-5-32-545:M" | Out-Null      # users can change the name from the tray menu
             Ok "Messenger name: '$name'"
 

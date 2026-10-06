@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.4.0
+
+Compatible with v1.0 - v1.3: PCs can be updated one at a time and keep messaging each other. Calls work between PCs that both have this version.
+
+### Added
+- **Voice calls.** A phone button next to each person whose PC can take calls. They see who is calling and click **Answer** or **Decline**; during the call there is **Mute** and **End call**. A missed or declined call shows **Call back**. Calls stay on the office network and use the messenger's existing port, so no new firewall rule or setup is needed. The audio is encrypted (AES-256) and signed with keys made from the office key for that one call. Calls are written to the history.
+- **Reply to a reply.** A reply pop-up now has a reply box, so people can answer back and forth without a chat window. PCs on older versions still show replies with OK only.
+- **History keeps the last 24 hours.** Older entries are deleted automatically, also after the PC was switched off.
+- **Dark mode.** The Send window, pop-ups and My profile follow the Windows light/dark setting. One click on the moon / sun button in the Send window (or *Dark mode* in the tray menu) switches it and remembers the choice (`Theme` in `config.json`). The title bar and scroll bars turn dark too.
+
+### Changed
+- Slimmer scroll bars that match the light and dark colours.
+- Running `Setup-This-PC.bat` again keeps the other settings in `config.json` (it used to keep only the name).
+- Test copies (`-ConfigDir`) keep their own message history instead of writing to the real one.
+
 ## v1.3.0
 
 Compatible with v1.0 - v1.2: PCs can be updated one at a time and keep messaging each other.

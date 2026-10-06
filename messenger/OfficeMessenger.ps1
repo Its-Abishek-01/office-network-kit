@@ -15,7 +15,8 @@ param(
     [string]$PcName,            # testing: pretend to be this PC
     [string]$Preview,           # testing: render the windows to PNG files in this folder and exit
     [string]$ApplyUpdate,       # updater (run by "Update now"): install the signed update in this folder
-    [switch]$ForceAway          # testing: always report Away
+    [switch]$ForceAway,         # testing: always report Away
+    [switch]$TestAudio          # testing: calls send a tone instead of the microphone and play nothing
 )
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
@@ -23,7 +24,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.3.0'
+$AppVersion    = '1.4.0'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
@@ -74,10 +75,11 @@ $WinIcon  = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($TrayI
 $CfgFile = Join-Path $ConfigDir 'config.json'
 $KeyFile = Join-Path $ConfigDir 'messenger-key.txt'
 $LogDir  = Join-Path $env:APPDATA 'OfficeMessenger'
-$LogFile = Join-Path $LogDir 'history.txt'
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-# profile photo and other people's photos (per Windows user; test copies keep theirs in their own folder)
+# history, profile photo and other people's photos (per Windows user; test copies keep theirs in their own folder)
 $DataDir   = if ($ConfigDir -eq "$env:ProgramData\OfficeMessenger") { $LogDir } else { $ConfigDir }
+$LogFile   = Join-Path $DataDir 'history.txt'
+$HistoryHours = 24       # older history is deleted
 $PhotoFile = Join-Path $DataDir 'my-photo.jpg'
 $PhotoDir  = Join-Path $DataDir 'photos'
 New-Item -ItemType Directory -Path $PhotoDir -Force -ErrorAction SilentlyContinue | Out-Null
@@ -93,14 +95,17 @@ $Hmac = [Security.Cryptography.HMACSHA256]::new($OfficeKey)
 function Get-SubKey([string]$Label) { [Security.Cryptography.HMACSHA256]::new($OfficeKey).ComputeHash([Text.Encoding]::UTF8.GetBytes($Label)) }
 $EncKey = Get-SubKey 'office-messenger/v2/encrypt'
 $Hmac2  = [Security.Cryptography.HMACSHA256]::new((Get-SubKey 'office-messenger/v2/sign'))
+$CallKey = Get-SubKey 'office-messenger/v2/call'   # v1.4 voice calls: per-call audio keys come from this
 
 $MyPc   = if ($PcName) { $PcName } else { $env:COMPUTERNAME }
 $MyName = $env:USERNAME
 $UpdateCheck = $true
+$ThemeSetting = 'Auto'   # 'Auto' (follow Windows), 'Light' or 'Dark'
 if (Test-Path -LiteralPath $CfgFile) {
     try {
         $cfg = Get-Content -LiteralPath $CfgFile -Raw | ConvertFrom-Json
         if ($cfg.Name) { $MyName = $cfg.Name }
+        if ($cfg.Theme -in 'Auto', 'Light', 'Dark') { $ThemeSetting = $cfg.Theme }
         if ($cfg.PSObject.Properties['UpdateCheck'] -and $cfg.UpdateCheck -eq $false) { $UpdateCheck = $false }
         if ($cfg.PSObject.Properties['AwayMinutes'] -and [int]$cfg.AwayMinutes -gt 0) { $AwayMinutes = [int]$cfg.AwayMinutes }
     } catch {}
@@ -113,8 +118,29 @@ $script:MyPhotoHash = ''
 if (Test-Path -LiteralPath $PhotoFile) { try { $script:MyPhotoHash = Get-PhotoHash ([IO.File]::ReadAllBytes($PhotoFile)) } catch {} }
 $script:IsAway = [bool]$ForceAway
 
+$HistoryFormat = 'yyyy-MM-dd hh:mm tt'
 function Write-History([string]$Line) {
-    try { Add-Content -LiteralPath $LogFile -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd hh:mm tt'), $Line) -Encoding UTF8 } catch {}
+    try { Add-Content -LiteralPath $LogFile -Value ("[{0}] {1}" -f (Get-Date -Format $HistoryFormat), $Line) -Encoding UTF8 } catch {}
+}
+
+# Delete history entries older than $HistoryHours. Lines of a multi-line message go with their entry;
+# lines whose time can't be read are kept (never delete what we can't date).
+function Remove-OldHistory {
+    if (-not (Test-Path -LiteralPath $LogFile)) { return }
+    try {
+        $cut = (Get-Date).AddHours(-$HistoryHours)
+        $lines = [IO.File]::ReadAllLines($LogFile, [Text.Encoding]::UTF8)
+        $keep = New-Object System.Collections.Generic.List[string]
+        $keeping = $true
+        foreach ($l in $lines) {
+            $m = [regex]::Match($l, '^\[([^\]]+)\] ')
+            $t = [datetime]::MinValue
+            if ($m.Success -and [datetime]::TryParseExact($m.Groups[1].Value, $HistoryFormat, [Globalization.CultureInfo]::CurrentCulture, 'None', [ref]$t)) { $keeping = $t -ge $cut }
+            elseif ($m.Success) { $keeping = $true }
+            if ($keeping) { $keep.Add($l) }
+        }
+        if ($keep.Count -lt $lines.Count) { [IO.File]::WriteAllLines($LogFile, $keep, (New-Object Text.UTF8Encoding($true))) }
+    } catch {}
 }
 
 # ---------------------------------------------------------------- protocol
@@ -128,8 +154,10 @@ function Write-History([string]$Line) {
 # so they keep working; v1.2+ PCs send v2 to PCs that announced caps=2 and v1 to everyone else.
 # Older PCs answer 'NO' to v2 packets (no 'sig' field), so they never show an encrypted message as gibberish.
 # v1.3+ also announces "pic=<photo fingerprint>;away=0|1" and answers v2 'getpic' / 'getupdate' requests.
+# v1.4+ announces "call=1" and takes voice calls: v2 'call' (ring), 'callno' (declined), 'callend' (caller gave up),
+# 'callgo' (answered: that TCP connection then carries the encrypted audio). Only sent to PCs that announced call=1.
 
-function Get-CapsText { "caps=2;ver=$AppVersion;pic=$($script:MyPhotoHash);away=$(if ($script:IsAway) { 1 } else { 0 })" }
+function Get-CapsText { "caps=2;ver=$AppVersion;pic=$($script:MyPhotoHash);away=$(if ($script:IsAway) { 1 } else { 0 });call=1" }
 
 function Get-SigText($p) { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $p.type, $p.id, $p.pc, $p.name, $p.ts, $p.text, $p.urgent }
 function Get-Sig([string]$s) { [Convert]::ToBase64String($Hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($s))) }
@@ -194,10 +222,10 @@ function Read-Packet([string]$Json) {
     $p
 }
 
-# "caps=2;ver=1.3.0;pic=ab12..;away=1" -> @{ Caps = 2; Ver = '1.3.0'; Pic = 'ab12..'; Away = $true }
+# "caps=2;ver=1.3.0;pic=ab12..;away=1;call=1" -> @{ Caps = 2; Ver = '1.3.0'; Pic = 'ab12..'; Away = $true; Call = $true }
 # anything else (older versions) -> Caps 1
 function Read-Caps([string]$Text) {
-    $r = @{ Caps = 1; Ver = ''; Pic = ''; Away = $false }
+    $r = @{ Caps = 1; Ver = ''; Pic = ''; Away = $false; Call = $false }
     foreach ($part in "$Text".Split(';')) {
         $kv = $part.Split('=', 2)
         if ($kv.Count -ne 2) { continue }
@@ -206,6 +234,7 @@ function Read-Caps([string]$Text) {
             'ver'  { $r.Ver = $kv[1] }
             'pic'  { if ($kv[1] -match '^[0-9a-f]{16}$') { $r.Pic = $kv[1] } }
             'away' { $r.Away = $kv[1] -eq '1' }
+            'call' { $r.Call = $kv[1] -eq '1' }
         }
     }
     $r
@@ -324,9 +353,41 @@ if ($SendTo) {
 # ---------------------------------------------------------------- UI helpers
 
 $Styles = @'
+<Style TargetType="TextBox">
+  <Setter Property="Foreground" Value="#0F172A"/>
+  <Setter Property="CaretBrush" Value="#0F172A"/>
+</Style>
+<Style TargetType="ScrollBar">
+  <Style.Triggers>
+    <Trigger Property="Orientation" Value="Vertical">
+      <Setter Property="Width" Value="10"/>
+      <Setter Property="MinWidth" Value="10"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Track x:Name="PART_Track" IsDirectionReversed="True" Margin="2,2">
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Border x:Name="t" CornerRadius="3" Background="#CBD5E1"/>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="Background" Value="#94A3B8"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Trigger>
+  </Style.Triggers>
+</Style>
 <Style x:Key="Chip" TargetType="Button">
   <Setter Property="Foreground" Value="#0F172A"/>
-  <Setter Property="Background" Value="White"/>
+  <Setter Property="Background" Value="#FFFFFF"/>
   <Setter Property="BorderBrush" Value="#CBD5E1"/>
   <Setter Property="FontSize" Value="14"/>
   <Setter Property="FontWeight" Value="SemiBold"/>
@@ -391,7 +452,7 @@ $Styles = @'
           <TextBlock Text="&#xE724;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="2,0,0,0"/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1D4ED8"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#1E40AF"/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value>
@@ -417,7 +478,7 @@ $Styles = @'
   </Setter>
 </Style>
 <Style x:Key="LinkBtn" TargetType="Button">
-  <Setter Property="Foreground" Value="#2563EB"/>
+  <Setter Property="Foreground" Value="#1D4ED8"/>
   <Setter Property="FontSize" Value="13"/>
   <Setter Property="FontWeight" Value="SemiBold"/>
   <Setter Property="Cursor" Value="Hand"/>
@@ -439,7 +500,7 @@ $Styles = @'
   <Setter Property="Template">
     <Setter.Value>
       <ControlTemplate TargetType="CheckBox">
-        <Border x:Name="b" CornerRadius="19" BorderThickness="1" BorderBrush="#CBD5E1" Background="White" Padding="14,8">
+        <Border x:Name="b" CornerRadius="19" BorderThickness="1" BorderBrush="#CBD5E1" Background="#FFFFFF" Padding="14,8">
           <StackPanel Orientation="Horizontal">
             <TextBlock x:Name="i" Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="13" Foreground="#64748B" VerticalAlignment="Center"/>
             <TextBlock x:Name="t" Text="Urgent" FontSize="13.5" FontWeight="SemiBold" Foreground="#64748B" Margin="8,0,0,0" VerticalAlignment="Center"/>
@@ -481,8 +542,40 @@ $Styles = @'
 
 $Ns = 'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"'
 
-function New-Xaml([string]$Xaml) { [System.Windows.Markup.XamlReader]::Parse($Xaml.Replace('{{NS}}', $Ns).Replace('{{STYLES}}', $Styles)) }
-function New-Brush([string]$Hex) { (New-Object System.Windows.Media.BrushConverter).ConvertFromString($Hex) }
+# ---- dark mode: each light colour is swapped for its dark partner (in one pass, so swapped colours don't swap back).
+# Colours not listed (blue, red, avatar colours, white text on coloured buttons) look the same in both.
+$DarkColors = @{
+    '#FFFFFF' = '#1E293B'; '#F1F5F9' = '#0F172A'; '#F8FAFC' = '#0F172A'    # cards, window, input boxes
+    '#0F172A' = '#F1F5F9'; '#64748B' = '#94A3B8'; '#94A3B8' = '#64748B'    # text, grey text, hints
+    '#E2E8F0' = '#334155'; '#CBD5E1' = '#475569'                           # borders
+    '#EFF6FF' = '#172554'; '#BFDBFE' = '#1E40AF'; '#1D4ED8' = '#93C5FD'    # selected rows, quick messages, links
+    '#DCFCE7' = '#14532D'; '#15803D' = '#4ADE80'; '#16A34A' = '#22C55E'    # green: online, delivered, reply
+    '#FEE2E2' = '#450A0A'; '#B91C1C' = '#FCA5A5'; '#B45309' = '#FBBF24'    # red text, away
+}
+$DarkRegex = [regex](($DarkColors.Keys | ForEach-Object { [regex]::Escape($_) + '\b' }) -join '|')
+$script:Dark = $false
+
+function Update-Theme {
+    $script:Dark = switch ($script:ThemeSetting) {
+        'Dark'  { $true }
+        'Light' { $false }
+        default { try { (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0 } catch { $false } }
+    }
+}
+function ConvertTo-Theme([string]$s) { if ($script:Dark) { $DarkRegex.Replace($s, { param($m) $DarkColors[$m.Value] }) } else { $s } }
+
+Add-Type 'using System; using System.Runtime.InteropServices; public static class OmDwm { [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s); }'
+# dark title bar for windows that have one (Windows 10 2004+ uses attribute 20, older builds 19)
+function Set-TitleBarTheme($Win) {
+    if (-not $script:Dark) { return }
+    $Win.Add_SourceInitialized({
+        $h = (New-Object System.Windows.Interop.WindowInteropHelper($this)).Handle; $on = 1
+        try { if ([OmDwm]::DwmSetWindowAttribute($h, 20, [ref]$on, 4) -ne 0) { [void][OmDwm]::DwmSetWindowAttribute($h, 19, [ref]$on, 4) } } catch {}
+    })
+}
+
+function New-Xaml([string]$Xaml) { [System.Windows.Markup.XamlReader]::Parse((ConvertTo-Theme $Xaml.Replace('{{NS}}', $Ns).Replace('{{STYLES}}', $Styles))) }
+function New-Brush([string]$Hex) { (New-Object System.Windows.Media.BrushConverter).ConvertFromString((ConvertTo-Theme $Hex)) }
 function Get-Names($Win, [string[]]$Names) { $h = @{ Win = $Win }; foreach ($n in $Names) { $h[$n] = $Win.FindName($n) }; $h }
 
 function Get-Initials([string]$Name) {
@@ -556,9 +649,9 @@ $PopupXaml = @'
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="NoResize"
         Topmost="True" ShowInTaskbar="True" ShowActivated="True" FontFamily="Segoe UI" UseLayoutRounding="True">
   <Window.Resources>{{STYLES}}</Window.Resources>
-  <Border x:Name="Card" Margin="20" CornerRadius="16" Background="White" BorderBrush="#E2E8F0" BorderThickness="1">
+  <Border x:Name="Card" Margin="20" CornerRadius="16" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1">
     <Border.RenderTransform><TranslateTransform x:Name="Slide"/></Border.RenderTransform>
-    <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Direction="270" Opacity="0.25" Color="#0F172A"/></Border.Effect>
+    <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Direction="270" Opacity="0.25" Color="Black"/></Border.Effect>
     <Grid x:Name="Inner">
     <StackPanel>
       <Border x:Name="Accent" Height="6" Background="#2563EB"/>
@@ -627,6 +720,7 @@ function Show-Message($p, [string]$FromIp, [string]$SaveAs) {
         Write-History ("{0} {1} ({2}): {3}" -f $(if ($isReply) { 'Reply from' } elseif ($isUrgent) { 'URGENT from' } else { 'From' }), $p.name, $p.pc, $p.text)
     }
 
+    Update-Theme
     $win = New-Xaml $PopupXaml
     $n = Get-Names $win 'Card', 'Inner', 'Slide', 'Accent', 'AvatarBg', 'Initials', 'Title', 'Badge', 'BadgeText', 'Meta', 'CloseBtn',
                         'Body', 'Quick', 'Q1', 'Q2', 'Q3', 'ReplyBox', 'ReplyHint', 'ReplyText', 'ReplySend', 'OkBtn'
@@ -641,13 +735,15 @@ function Show-Message($p, [string]$FromIp, [string]$SaveAs) {
     if ($isUrgent) {
         $n.Accent.Background = New-Brush '#DC2626'
         $n.Badge.Visibility = 'Visible'; $n.Badge.Background = New-Brush '#FEE2E2'
-        $n.BadgeText.Text = 'URGENT'; $n.BadgeText.Foreground = New-Brush '#DC2626'
+        $n.BadgeText.Text = 'URGENT'; $n.BadgeText.Foreground = New-Brush '#B91C1C'
         foreach ($b in $n.Q1) { $b.Background = New-Brush '#DC2626'; $b.BorderBrush = New-Brush '#DC2626' }
     } elseif ($isReply) {
         $n.Accent.Background = New-Brush '#16A34A'
         $n.Badge.Visibility = 'Visible'; $n.Badge.Background = New-Brush '#DCFCE7'
         $n.BadgeText.Text = 'REPLY'; $n.BadgeText.Foreground = New-Brush '#15803D'
-        $n.Quick.Visibility = 'Collapsed'; $n.ReplyBox.Visibility = 'Collapsed'; $n.OkBtn.Visibility = 'Visible'
+        # answer a reply with the reply box (no chat window); older PCs show replies with OK only
+        $n.Quick.Visibility = 'Collapsed'; $n.OkBtn.Visibility = 'Visible'
+        $n.ReplyBox.Margin = '22,20,22,0'; $n.ReplyHint.Text = "Reply to $($p.name)..."
     }
 
     foreach ($b in $n.Q1, $n.Q2, $n.Q3) {
@@ -705,6 +801,9 @@ $SendXaml = @'
           <TextBlock x:Name="MeName" Foreground="#DBEAFE" FontSize="12.5" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="ThemeBtn" Style="{StaticResource HeaderBtn}" Margin="0,0,8,0">
+            <TextBlock x:Name="ThemeIcon" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/>
+          </Button>
           <Button x:Name="UpdateBtn" Style="{StaticResource HeaderBtn}" Margin="0,0,8,0" Visibility="Collapsed" ToolTip="Install the new version">
             <StackPanel Orientation="Horizontal">
               <TextBlock Text="&#xE896;" FontFamily="Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center"/>
@@ -721,7 +820,7 @@ $SendXaml = @'
       </Grid>
     </Border>
 
-    <Border Grid.Row="1" Margin="16,16,16,8" Background="White" CornerRadius="14" BorderBrush="#E2E8F0" BorderThickness="1" Padding="14,14,8,8">
+    <Border Grid.Row="1" Margin="16,16,16,8" Background="#FFFFFF" CornerRadius="14" BorderBrush="#E2E8F0" BorderThickness="1" Padding="14,14,8,8">
       <Grid>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
         <Grid Margin="2,0,6,10">
@@ -751,7 +850,7 @@ $SendXaml = @'
       </Grid>
     </Border>
 
-    <Border Grid.Row="2" Margin="16,8,16,16" Background="White" CornerRadius="14" BorderBrush="#E2E8F0" BorderThickness="1" Padding="14">
+    <Border Grid.Row="2" Margin="16,8,16,16" Background="#FFFFFF" CornerRadius="14" BorderBrush="#E2E8F0" BorderThickness="1" Padding="14">
       <StackPanel>
         <WrapPanel x:Name="QuickPanel"/>
         <Border CornerRadius="12" BorderBrush="#E2E8F0" BorderThickness="1" Background="#F8FAFC" Padding="12,8" Margin="0,2,0,0">
@@ -783,7 +882,7 @@ $PersonXaml = @'
   <Border Width="22" Height="22" CornerRadius="11" BorderThickness="2" HorizontalAlignment="Left" VerticalAlignment="Center">
     <Border.Style>
       <Style TargetType="Border">
-        <Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="Background" Value="White"/>
+        <Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="Background" Value="#FFFFFF"/>
         <Style.Triggers>
           <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
             <Setter Property="BorderBrush" Value="#2563EB"/><Setter Property="Background" Value="#2563EB"/>
@@ -802,6 +901,7 @@ $PersonXaml = @'
     <TextBlock x:Name="Pc" FontSize="12" Foreground="#64748B" Margin="0,1,0,0"/>
   </StackPanel>
   <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+    <Button x:Name="CallBtn" Style="{DynamicResource IconBtn}" Content="&#xE717;" FontSize="14" Foreground="#059669" ToolTip="Call" Margin="0,0,10,0" Visibility="Collapsed"/>
     <Ellipse x:Name="Dot" Width="8" Height="8" Fill="#22C55E" VerticalAlignment="Center"/>
     <TextBlock x:Name="State" Text="Online" FontSize="12" Foreground="#16A34A" Margin="6,0,0,0" VerticalAlignment="Center"/>
   </StackPanel>
@@ -826,6 +926,10 @@ function New-PersonRow($pe) {
         $row.FindName('Dot').Fill = New-Brush '#F59E0B'
         $row.FindName('State').Text = 'Away'; $row.FindName('State').Foreground = New-Brush '#B45309'
     }
+    if ($pe.Call) {
+        $cb = $row.FindName('CallBtn'); $cb.Visibility = 'Visible'; $cb.ToolTip = "Call $($pe.Name)"; $cb.Tag = $pe.Pc
+        $cb.Add_Click({ Start-Call $Peers[[string]$this.Tag] })
+    }
     $row.FindName('Nm').Text  = $pe.Name
     $row.FindName('Pc').Text  = if ($pe.Caps -ge 2) { "$($pe.Pc)   $([char]0x00B7)   v$($pe.Ver)" } else { "$($pe.Pc)   $([char]0x00B7)   older version (not encrypted)" }
     $row
@@ -835,7 +939,7 @@ function Set-Status([string]$Text, [string]$Kind = 'muted') {
     $ui = $script:SW; if (-not $ui) { return }
     $ui.Status.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
     $ui.Status.Text = $Text
-    $ui.Status.Foreground = New-Brush $(switch ($Kind) { 'ok' { '#15803D' } 'error' { '#DC2626' } default { '#64748B' } })
+    $ui.Status.Foreground = New-Brush $(switch ($Kind) { 'ok' { '#15803D' } 'error' { '#B91C1C' } default { '#64748B' } })
 }
 
 function Update-SendButton {
@@ -857,7 +961,7 @@ function Update-PeopleList {
     $onlinePcs = @($online | ForEach-Object { $_.Pc })
     foreach ($s in @($ui.Selected)) { if ($onlinePcs -notcontains $s) { [void]$ui.Selected.Remove($s) } }
 
-    $sig = ($shown | ForEach-Object { "$($_.Pc)=$($_.Name)=$($_.Caps)=$($_.Ver)=$($_.Away)=$($_.Pic)=$(Test-PhotoCached $_.Pic)" }) -join '|'
+    $sig = ($shown | ForEach-Object { "$($_.Pc)=$($_.Name)=$($_.Caps)=$($_.Ver)=$($_.Away)=$($_.Call)=$($_.Pic)=$(Test-PhotoCached $_.Pic)" }) -join '|'
     if ($sig -ne $ui.LastSig) {
         $ui.Rebuilding = $true
         $ui.People.Items.Clear()
@@ -921,8 +1025,10 @@ function Invoke-Send {
 }
 
 function New-SendWindow {
+    Update-Theme
     $win = New-Xaml $SendXaml
-    $ui = Get-Names $win 'MeBox', 'MeAv', 'MeInitials', 'MeName', 'UpdateBtn', 'RefreshBtn', 'OnlineCount', 'SelectAll', 'Search', 'SearchHint',
+    Set-TitleBarTheme $win
+    $ui = Get-Names $win 'MeBox', 'MeAv', 'MeInitials', 'MeName', 'ThemeBtn', 'ThemeIcon', 'UpdateBtn', 'RefreshBtn', 'OnlineCount', 'SelectAll', 'Search', 'SearchHint',
                          'People', 'Empty', 'QuickPanel', 'Msg', 'MsgHint', 'Urgent', 'SendBtn', 'SendText', 'Status'
     $ui.Selected = New-Object 'System.Collections.Generic.HashSet[string]'
     $ui.Rebuilding = $false
@@ -932,6 +1038,9 @@ function New-SendWindow {
     $ui.MeName.Text = Get-MeText
     $ui.UpdateBtn.Visibility = if ($script:NewerVersion) { 'Visible' } else { 'Collapsed' }
     $ui.MeBox.Add_MouseLeftButtonUp({ Show-ProfileDialog })
+    $ui.ThemeIcon.Text = if ($script:Dark) { [char]0xE706 } else { [char]0xE708 }   # sun / moon
+    $ui.ThemeBtn.ToolTip = if ($script:Dark) { 'Switch to light mode' } else { 'Switch to dark mode' }
+    $ui.ThemeBtn.Add_Click({ Switch-Theme })
     $ui.UpdateBtn.Add_Click({ Start-SelfUpdate })
 
     foreach ($q in $QuickMessages) {
@@ -977,6 +1086,31 @@ function Show-SendWindow {
     Find-People
 }
 
+# One click: dark <-> light, remembered in config.json. An open Send window is re-opened in the new colours,
+# keeping what was typed and who was picked; pop-ups already on screen keep their colours.
+function Switch-Theme {
+    $script:ThemeSetting = if ($script:Dark) { 'Light' } else { 'Dark' }
+    try { Save-Config @{ Theme = $script:ThemeSetting } } catch {}   # if it can't be saved it still applies until restart
+    Update-Theme
+    $old = $script:SW; if (-not $old) { return }
+    $w = $old.Win
+    $keep = @{ Text = $old.Msg.Text; Urgent = $old.Urgent.IsChecked; Search = $old.Search.Text; Selected = @($old.Selected)
+               Bounds = $w.RestoreBounds; Max = $w.WindowState -eq 'Maximized' }
+    $w.Close()
+    $ui = New-SendWindow
+    foreach ($pc in $keep.Selected) { [void]$ui.Selected.Add($pc) }
+    $ui.Search.Text = $keep.Search; $ui.Msg.Text = $keep.Text; $ui.Urgent.IsChecked = $keep.Urgent
+    if (-not $keep.Bounds.IsEmpty) {
+        $ui.Win.WindowStartupLocation = 'Manual'
+        $ui.Win.Left = $keep.Bounds.Left; $ui.Win.Top = $keep.Bounds.Top; $ui.Win.Width = $keep.Bounds.Width; $ui.Win.Height = $keep.Bounds.Height
+    }
+    $ui.Win.Show()
+    if ($keep.Max) { $ui.Win.WindowState = 'Maximized' }
+    $ui.Win.Activate() | Out-Null
+    Update-PeopleList
+    $ui.Msg.Focus() | Out-Null; $ui.Msg.CaretIndex = $ui.Msg.Text.Length
+}
+
 function Save-Config([hashtable]$Changes) {
     $h = [ordered]@{}
     if (Test-Path -LiteralPath $CfgFile) { try { (Get-Content -LiteralPath $CfgFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } } catch {} }
@@ -986,7 +1120,7 @@ function Save-Config([hashtable]$Changes) {
 
 $ProfileXaml = @'
 <Window {{NS}} Title="My profile - Office Messenger" Width="440" SizeToContent="Height" ResizeMode="NoResize"
-        WindowStartupLocation="CenterScreen" Background="White" FontFamily="Segoe UI" Topmost="True" UseLayoutRounding="True">
+        WindowStartupLocation="CenterScreen" Background="#FFFFFF" FontFamily="Segoe UI" Topmost="True" UseLayoutRounding="True">
   <Window.Resources>{{STYLES}}</Window.Resources>
   <StackPanel Margin="26,24,26,14">
     <TextBlock Text="My profile" FontSize="19" FontWeight="SemiBold" Foreground="#0F172A"/>
@@ -1032,7 +1166,9 @@ function Update-ProfilePreview($ui) {
 
 function Show-ProfileDialog([string]$SaveAs, [byte[]]$SamplePhoto) {
     if ($script:ProfileOpen) { return }
+    Update-Theme
     $win = New-Xaml $ProfileXaml
+    Set-TitleBarTheme $win
     $ui = Get-Names $win 'Pic', 'PicInitials', 'ChooseBtn', 'RemoveBtn', 'NameBox', 'SaveBtn'
     $ui.State = @{ Photo = $null; Changed = $false }
     if ($SamplePhoto) { $ui.State.Photo = $SamplePhoto }
@@ -1078,6 +1214,541 @@ function Show-ProfileDialog([string]$SaveAs, [byte[]]$SamplePhoto) {
     Send-Udp (New-Packet 'hello' (Get-CapsText)) $script:Broadcasts    # others pick up the new name / photo
 }
 
+# ---------------------------------------------------------------- voice calls (v1.4+)
+#
+# One call at a time, between PCs that announced "call=1":
+#   caller --v2 'call' (text = call id)--> callee        answers OK (rings) or BUSY
+#   callee --v2 'callno'--> caller                         declined
+#   caller --v2 'callend'--> callee                        caller gave up (missed call)
+#   callee opens a TCP connection to the caller and sends v2 'callgo'; the caller answers OK
+#   and that connection then carries the audio both ways (see OmCall below).
+# Audio keys are made from the office key and the call id, so every call has its own keys.
+
+$CallTimeout = 35        # seconds of ringing before "No answer" / "Missed call"
+$RingFile = "$env:SystemRoot\Media\Ring06.wav"
+
+# Compiled the first time a call starts, so starting the messenger stays fast.
+$CallEngineCs = @'
+using System;
+using System.Collections.Generic;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+
+// One voice call over an already-connected TCP socket: 16 kHz mono 16-bit PCM in 20 ms frames.
+// Each frame: [2-byte length][16-byte IV][AES-256-CBC ciphertext][16-byte HMAC-SHA256 tag over direction, sequence, IV, ciphertext].
+// Uses only winmm (built into Windows). TestTone: send a generated tone instead of the microphone and play nothing (tests).
+public sealed class OmCall : IDisposable {
+    const int Rate = 16000, FrameBytes = 640, InBufs = 6, OutBufs = 4;
+    const int WAVE_MAPPER = -1, CALLBACK_EVENT = 0x50000, WHDR_DONE = 1;
+
+    [StructLayout(LayoutKind.Sequential)] struct WAVEFORMATEX { public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec; public ushort nBlockAlign, wBitsPerSample, cbSize; }
+    [StructLayout(LayoutKind.Sequential)] struct WAVEHDR { public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded; public IntPtr dwUser; public uint dwFlags, dwLoops; public IntPtr lpNext, reserved; }
+    [DllImport("winmm.dll")] static extern int waveInGetNumDevs();
+    [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, int dev, ref WAVEFORMATEX f, IntPtr cb, IntPtr inst, int flags);
+    [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr h, int dev, ref WAVEFORMATEX f, IntPtr cb, IntPtr inst, int flags);
+    [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr h, IntPtr hdr, int size);
+    [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr h);
+
+    static readonly int HdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+    static readonly int FlagsOffset = (int)Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags");
+    static readonly int RecordedOffset = (int)Marshal.OffsetOf(typeof(WAVEHDR), "dwBytesRecorded");
+
+    readonly TcpClient tcp; readonly NetworkStream ns;
+    readonly byte[] encKey, macKey; readonly byte sendDir, recvDir;
+    readonly bool testTone;
+    readonly object sendLock = new object();
+    readonly Queue<byte[]> playQ = new Queue<byte[]>();
+    readonly AutoResetEvent inEvt = new AutoResetEvent(false), outEvt = new AutoResetEvent(false);
+    IntPtr hIn = IntPtr.Zero, hOut = IntPtr.Zero;
+    IntPtr[] inHdr = new IntPtr[InBufs], outHdr = new IntPtr[OutBufs];
+    Thread tCap, tRecv, tPlay;
+    long sendSeq, recvSeq;
+    int stopped;
+
+    public volatile bool Muted;
+    public volatile bool Ended;
+    public volatile string EndReason = "";
+    public volatile bool NoMicrophone, NoSpeaker;
+    public volatile int MicPeak;            // highest level heard from the microphone (0-32767), to spot a blocked microphone
+    public long FramesSent, FramesReceived, BadFrames;
+    public bool ToneOk;                     // test mode: received frames carried the other side's tone
+    public int ToneLevel = 8000;            // test mode: loudness of the generated tone (0 = silence)
+
+    public OmCall(TcpClient client, byte[] encKey, byte[] macKey, bool isCaller, bool testTone) {
+        tcp = client; tcp.NoDelay = true;
+        ns = tcp.GetStream(); ns.ReadTimeout = 10000; ns.WriteTimeout = 5000;   // no audio for 10 s = connection lost
+        this.encKey = encKey; this.macKey = macKey; this.testTone = testTone;
+        sendDir = (byte)(isCaller ? 1 : 2); recvDir = (byte)(isCaller ? 2 : 1);
+    }
+
+    static WAVEFORMATEX Format() {
+        WAVEFORMATEX f = new WAVEFORMATEX();
+        f.wFormatTag = 1; f.nChannels = 1; f.nSamplesPerSec = Rate; f.wBitsPerSample = 16;
+        f.nBlockAlign = 2; f.nAvgBytesPerSec = Rate * 2; f.cbSize = 0;
+        return f;
+    }
+
+    static IntPtr NewHeader(int bytes) {
+        IntPtr h = Marshal.AllocHGlobal(HdrSize);
+        WAVEHDR w = new WAVEHDR(); w.lpData = Marshal.AllocHGlobal(bytes); w.dwBufferLength = (uint)bytes;
+        Marshal.StructureToPtr(w, h, false);
+        return h;
+    }
+    static void FreeHeader(IntPtr h) {
+        if (h == IntPtr.Zero) return;
+        WAVEHDR w = (WAVEHDR)Marshal.PtrToStructure(h, typeof(WAVEHDR));
+        Marshal.FreeHGlobal(w.lpData); Marshal.FreeHGlobal(h);
+    }
+    static bool IsDone(IntPtr h) { return (Marshal.ReadInt32(h, FlagsOffset) & WHDR_DONE) != 0; }
+
+    public void Start() {
+        WAVEFORMATEX f = Format();
+        if (!testTone) {
+            if (waveInGetNumDevs() == 0 || waveInOpen(out hIn, WAVE_MAPPER, ref f, inEvt.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT) != 0) { hIn = IntPtr.Zero; NoMicrophone = true; }
+            else {
+                for (int i = 0; i < InBufs; i++) { inHdr[i] = NewHeader(FrameBytes); waveInPrepareHeader(hIn, inHdr[i], HdrSize); waveInAddBuffer(hIn, inHdr[i], HdrSize); }
+                waveInStart(hIn);
+            }
+            if (waveOutOpen(out hOut, WAVE_MAPPER, ref f, outEvt.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT) != 0) { hOut = IntPtr.Zero; NoSpeaker = true; }
+            else for (int i = 0; i < OutBufs; i++) { outHdr[i] = NewHeader(FrameBytes); waveOutPrepareHeader(hOut, outHdr[i], HdrSize); Marshal.WriteInt32(outHdr[i], FlagsOffset, Marshal.ReadInt32(outHdr[i], FlagsOffset) | WHDR_DONE); }
+        }
+        tCap = new Thread(CaptureLoop); tCap.IsBackground = true; tCap.Start();
+        tRecv = new Thread(ReceiveLoop); tRecv.IsBackground = true; tRecv.Start();
+        tPlay = new Thread(PlayLoop); tPlay.IsBackground = true; tPlay.Start();
+    }
+
+    // ---- sending: microphone (or test tone, or silence) -> encrypted frames
+    void CaptureLoop() {
+        byte[] silence = new byte[FrameBytes];
+        double phase = 0;
+        DateTime next = DateTime.UtcNow;
+        int idx = 0;
+        try {
+            while (!Ended) {
+                byte[] pcm;
+                if (hIn != IntPtr.Zero) {
+                    if (!IsDone(inHdr[idx])) { inEvt.WaitOne(50); continue; }
+                    int got = Marshal.ReadInt32(inHdr[idx], RecordedOffset);
+                    WAVEHDR w = (WAVEHDR)Marshal.PtrToStructure(inHdr[idx], typeof(WAVEHDR));
+                    pcm = new byte[FrameBytes];
+                    Marshal.Copy(w.lpData, pcm, 0, Math.Min(got, FrameBytes));
+                    Marshal.WriteInt32(inHdr[idx], FlagsOffset, Marshal.ReadInt32(inHdr[idx], FlagsOffset) & ~WHDR_DONE);
+                    waveInAddBuffer(hIn, inHdr[idx], HdrSize);
+                    idx = (idx + 1) % InBufs;
+                    for (int i = 0; i < FrameBytes; i += 2) { int v = Math.Abs((int)BitConverter.ToInt16(pcm, i)); if (v > MicPeak) MicPeak = Math.Min(v, 32767); }
+                } else {
+                    // no microphone (or test): keep 50 frames a second flowing so the other side knows we are still here
+                    next = next.AddMilliseconds(20);
+                    int wait = (int)(next - DateTime.UtcNow).TotalMilliseconds;
+                    if (wait > 0) Thread.Sleep(wait);
+                    if (testTone) {
+                        pcm = new byte[FrameBytes];
+                        double hz = sendDir == 1 ? 440 : 660;
+                        for (int i = 0; i < FrameBytes / 2; i++) { short v = (short)(Math.Sin(phase) * ToneLevel); phase += 2 * Math.PI * hz / Rate; pcm[2 * i] = (byte)v; pcm[2 * i + 1] = (byte)(v >> 8); }
+                    } else pcm = silence;
+                }
+                SendFrame(Muted ? silence : pcm);
+            }
+        } catch (Exception) { Finish("Call ended"); }
+    }
+
+    void SendFrame(byte[] pcm) {
+        byte[] iv = new byte[16];
+        using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(iv);
+        byte[] ct;
+        using (RijndaelManaged aes = new RijndaelManaged()) {
+            aes.BlockSize = 128; aes.Key = encKey; aes.IV = iv; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+            using (ICryptoTransform t = aes.CreateEncryptor()) ct = t.TransformFinalBlock(pcm, 0, pcm.Length);
+        }
+        byte[] tag = Tag(sendDir, sendSeq++, iv, ct);
+        int len = 16 + ct.Length + 16;
+        byte[] buf = new byte[2 + len];
+        buf[0] = (byte)(len >> 8); buf[1] = (byte)len;
+        Buffer.BlockCopy(iv, 0, buf, 2, 16); Buffer.BlockCopy(ct, 0, buf, 18, ct.Length); Buffer.BlockCopy(tag, 0, buf, 18 + ct.Length, 16);
+        lock (sendLock) ns.Write(buf, 0, buf.Length);
+        Interlocked.Increment(ref FramesSent);
+    }
+
+    byte[] Tag(byte dir, long seq, byte[] iv, byte[] ct) {
+        using (HMACSHA256 h = new HMACSHA256(macKey)) {
+            byte[] head = new byte[9]; head[0] = dir; Buffer.BlockCopy(BitConverter.GetBytes(seq), 0, head, 1, 8);
+            h.TransformBlock(head, 0, 9, null, 0); h.TransformBlock(iv, 0, 16, null, 0); h.TransformFinalBlock(ct, 0, ct.Length);
+            byte[] t = new byte[16]; Buffer.BlockCopy(h.Hash, 0, t, 0, 16); return t;
+        }
+    }
+
+    // ---- receiving: encrypted frames -> play queue
+    void ReadExactly(byte[] b, int n) {
+        int off = 0;
+        while (off < n) { int r = ns.Read(b, off, n - off); if (r <= 0) throw new System.IO.EndOfStreamException(); off += r; }
+    }
+
+    void ReceiveLoop() {
+        byte[] lenB = new byte[2];
+        try {
+            while (!Ended) {
+                ReadExactly(lenB, 2);
+                int len = (lenB[0] << 8) | lenB[1];
+                if (len < 48 || len > 4096) { Finish("Connection problem"); return; }
+                byte[] f = new byte[len]; ReadExactly(f, len);
+                byte[] iv = new byte[16], ct = new byte[len - 32], tag = new byte[16];
+                Buffer.BlockCopy(f, 0, iv, 0, 16); Buffer.BlockCopy(f, 16, ct, 0, ct.Length); Buffer.BlockCopy(f, len - 16, tag, 0, 16);
+                byte[] want = Tag(recvDir, recvSeq++, iv, ct);
+                int diff = 0; for (int i = 0; i < 16; i++) diff |= want[i] ^ tag[i];
+                if (diff != 0) { Interlocked.Increment(ref BadFrames); Finish("Connection problem (audio check failed)"); return; }
+                byte[] pcm;
+                using (RijndaelManaged aes = new RijndaelManaged()) {
+                    aes.BlockSize = 128; aes.Key = encKey; aes.IV = iv; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                    using (ICryptoTransform t = aes.CreateDecryptor()) pcm = t.TransformFinalBlock(ct, 0, ct.Length);
+                }
+                Interlocked.Increment(ref FramesReceived);
+                if (testTone) { CheckTone(pcm); continue; }
+                lock (playQ) {
+                    playQ.Enqueue(pcm);
+                    while (playQ.Count > 10) playQ.Dequeue();   // more than 200 ms behind: catch up
+                }
+                outEvt.Set();
+            }
+        } catch (Exception e) { Finish(e is System.IO.EndOfStreamException ? "Call ended" : "Connection lost"); }
+    }
+
+    void CheckTone(byte[] pcm) {
+        // the other side's tone: steady, loud enough, not silence
+        int peak = 0; for (int i = 0; i < pcm.Length; i += 2) peak = Math.Max(peak, Math.Abs((int)BitConverter.ToInt16(pcm, i)));
+        if (peak > 6000 && peak < 9000) ToneOk = true;     // both sides use the default level in tests
+    }
+
+    // ---- playing: keep up to 4 frames (80 ms) queued in the sound card; start once 3 frames have arrived
+    void PlayLoop() {
+        byte[] silence = new byte[FrameBytes];
+        bool started = false;
+        int idx = 0;
+        try {
+            while (!Ended) {
+                if (hOut == IntPtr.Zero) { Thread.Sleep(100); continue; }
+                if (!IsDone(outHdr[idx])) { outEvt.WaitOne(20); continue; }
+                byte[] pcm = null;
+                lock (playQ) {
+                    if (!started && playQ.Count >= 3) started = true;
+                    if (started && playQ.Count > 0) pcm = playQ.Dequeue();
+                    if (started && playQ.Count == 0 && pcm == null) started = false;   // ran dry: buffer up again
+                }
+                if (pcm == null) { if (!started) { outEvt.WaitOne(20); continue; } pcm = silence; }
+                WAVEHDR w = (WAVEHDR)Marshal.PtrToStructure(outHdr[idx], typeof(WAVEHDR));
+                Marshal.Copy(pcm, 0, w.lpData, Math.Min(pcm.Length, FrameBytes));
+                Marshal.WriteInt32(outHdr[idx], FlagsOffset, Marshal.ReadInt32(outHdr[idx], FlagsOffset) & ~WHDR_DONE);
+                waveOutWrite(hOut, outHdr[idx], HdrSize);
+                idx = (idx + 1) % OutBufs;
+            }
+        } catch (Exception) { }
+    }
+
+    void Finish(string reason) {
+        if (Ended) return;
+        EndReason = reason; Ended = true;
+        try { tcp.Close(); } catch { }
+        inEvt.Set(); outEvt.Set();
+    }
+
+    // Hang up: stop everything and free the sound devices (safe to call more than once)
+    public void Stop() {
+        if (Interlocked.Exchange(ref stopped, 1) == 1) return;
+        Finish(EndReason == "" ? "Call ended" : EndReason);
+        foreach (Thread t in new Thread[] { tCap, tRecv, tPlay }) if (t != null) t.Join(1500);
+        if (hIn != IntPtr.Zero) { waveInReset(hIn); foreach (IntPtr h in inHdr) if (h != IntPtr.Zero) waveInUnprepareHeader(hIn, h, HdrSize); waveInClose(hIn); hIn = IntPtr.Zero; }
+        if (hOut != IntPtr.Zero) { waveOutReset(hOut); foreach (IntPtr h in outHdr) if (h != IntPtr.Zero) waveOutUnprepareHeader(hOut, h, HdrSize); waveOutClose(hOut); hOut = IntPtr.Zero; }
+        foreach (IntPtr h in inHdr) FreeHeader(h);
+        foreach (IntPtr h in outHdr) FreeHeader(h);
+        inHdr = new IntPtr[InBufs]; outHdr = new IntPtr[OutBufs];
+    }
+
+    public void Dispose() { Stop(); }
+}
+'@
+
+function Initialize-CallEngine {
+    if ('OmCall' -as [type]) { return $true }
+    try { Add-Type -TypeDefinition $CallEngineCs -ErrorAction Stop; $true }
+    catch {
+        Write-History "Error: calls unavailable: $($_.Exception.Message)"
+        [void][System.Windows.MessageBox]::Show("Calls can't start on this PC.`n`n$($_.Exception.Message)", $AppName, 'OK', 'Warning')
+        $false
+    }
+}
+
+function Get-CallKeys([string]$Id) {
+    $h = [Security.Cryptography.HMACSHA256]::new($CallKey)
+    @{ Enc = $h.ComputeHash([Text.Encoding]::UTF8.GetBytes("enc/$Id")); Mac = $h.ComputeHash([Text.Encoding]::UTF8.GetBytes("mac/$Id")) }
+}
+
+$CallXaml = @'
+<Window {{NS}} Title="Office Messenger - Call" Width="400" SizeToContent="Height"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="NoResize"
+        Topmost="True" ShowInTaskbar="True" ShowActivated="True" FontFamily="Segoe UI" UseLayoutRounding="True">
+  <Window.Resources>{{STYLES}}</Window.Resources>
+  <Border x:Name="Card" Margin="20" CornerRadius="16" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="1">
+    <Border.RenderTransform><TranslateTransform x:Name="Slide"/></Border.RenderTransform>
+    <Border.Effect><DropShadowEffect BlurRadius="30" ShadowDepth="6" Direction="270" Opacity="0.25" Color="Black"/></Border.Effect>
+    <StackPanel Margin="24,24,24,14">
+      <Grid Width="76" Height="76" HorizontalAlignment="Center">
+        <Ellipse x:Name="Av"/>
+        <TextBlock x:Name="Ini" Foreground="White" FontSize="25" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+      <TextBlock x:Name="Nm" FontSize="19" FontWeight="SemiBold" Foreground="#0F172A" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,12,0,0"/>
+      <TextBlock x:Name="St" FontSize="13.5" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+      <TextBlock x:Name="Hint" FontSize="12.5" Foreground="#B45309" TextAlignment="Center" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"/>
+      <WrapPanel HorizontalAlignment="Center" Margin="0,20,0,0">
+        <Button x:Name="AnswerBtn" Style="{StaticResource PrimaryChip}" Background="#059669" BorderBrush="#059669" MinWidth="120">
+          <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE717;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock Text="Answer" Margin="8,0,0,0"/></StackPanel>
+        </Button>
+        <Button x:Name="MuteBtn" Style="{StaticResource Chip}" MinWidth="110">
+          <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE720;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock x:Name="MuteText" Text="Mute" Margin="8,0,0,0"/></StackPanel>
+        </Button>
+        <Button x:Name="EndBtn" Style="{StaticResource PrimaryChip}" Background="#DC2626" BorderBrush="#DC2626" MinWidth="120">
+          <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE778;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock x:Name="EndText" Text="End call" Margin="8,0,0,0"/></StackPanel>
+        </Button>
+        <Button x:Name="CallBackBtn" Style="{StaticResource PrimaryChip}" MinWidth="110">
+          <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE717;" FontFamily="Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center"/><TextBlock Text="Call back" Margin="8,0,0,0"/></StackPanel>
+        </Button>
+        <Button x:Name="CloseBtn" Style="{StaticResource Chip}" Content="Close" MinWidth="90"/>
+      </WrapPanel>
+    </StackPanel>
+  </Border>
+</Window>
+'@
+
+$script:Call = $null   # the current (or just finished) call: State outgoing | incoming | active | ended
+
+function Test-InCall { $script:Call -and $script:Call.State -in 'outgoing', 'incoming', 'active' }
+
+function Show-CallWindow([string]$Status, [string]$SaveAs) {
+    $c = $script:Call
+    Update-Theme
+    $win = New-Xaml $CallXaml
+    $ui = Get-Names $win 'Card', 'Slide', 'Av', 'Ini', 'Nm', 'St', 'Hint', 'AnswerBtn', 'MuteBtn', 'MuteText', 'EndBtn', 'EndText', 'CallBackBtn', 'CloseBtn'
+    $win.Icon = $WinIcon
+    Set-Avatar $ui.Av $ui.Ini $c.Name $(if ($Peers[$c.Pc]) { $Peers[$c.Pc].Pic })
+    $ui.Nm.Text = $c.Name
+    $ui.AnswerBtn.Add_Click({ Approve-Call })
+    $ui.MuteBtn.Add_Click({ Switch-Mute })
+    $ui.EndBtn.Add_Click({ Stop-Call })
+    $ui.CallBackBtn.Add_Click({ $pc = $script:Call.Pc; Close-CallWindow; Start-Call $Peers[$pc] })
+    $ui.CloseBtn.Add_Click({ Close-CallWindow })
+    $ui.Card.Add_MouseLeftButtonDown({ try { [System.Windows.Window]::GetWindow($this).DragMove() } catch {} })
+    $wa = [System.Windows.SystemParameters]::WorkArea
+    $win.WindowStartupLocation = 'Manual'
+    $win.Left = $wa.Left + ($wa.Width - $win.Width) / 2
+    $win.Top  = $wa.Top + [Math]::Max(40, $wa.Height * 0.12)
+    $c.Ui = $ui
+    Set-CallUi $Status
+    if ($SaveAs) { Save-WindowPng $win $SaveAs; $c.Ui = $null; return }
+    $win.Add_Closing({ if ((Test-InCall) -and $script:Call.Ui -and $script:Call.Ui.Win -eq $this) { Stop-Call } })
+    $win.Add_Closed({ if ($script:Call -and $script:Call.Ui -and $script:Call.Ui.Win -eq $this) { $script:Call.Ui = $null } })
+    $win.Show()
+    $win.Activate() | Out-Null
+    Start-FadeIn $win $ui.Slide
+}
+
+# Buttons and texts for the current state
+function Set-CallUi([string]$Status) {
+    $c = $script:Call; if (-not $c -or -not $c.Ui) { return }
+    $ui = $c.Ui
+    $vis = @{ AnswerBtn = 'Collapsed'; MuteBtn = 'Collapsed'; EndBtn = 'Collapsed'; CallBackBtn = 'Collapsed'; CloseBtn = 'Collapsed' }
+    switch ($c.State) {
+        'outgoing' { $vis.EndBtn = 'Visible'; $ui.EndText.Text = 'Cancel' }
+        'incoming' { $vis.AnswerBtn = 'Visible'; $vis.EndBtn = 'Visible'; $ui.EndText.Text = 'Decline' }
+        'active'   { $vis.MuteBtn = 'Visible'; $vis.EndBtn = 'Visible'; $ui.EndText.Text = 'End call' }
+        'ended'    { $vis.CloseBtn = 'Visible'; if ($c.CallBack -and $Peers[$c.Pc] -and $Peers[$c.Pc].Call) { $vis.CallBackBtn = 'Visible' } }
+    }
+    foreach ($k in $vis.Keys) { $ui[$k].Visibility = $vis[$k] }
+    if ($Status) { $ui.St.Text = $Status }
+}
+
+function Set-CallHint([string]$Text) {
+    $c = $script:Call; if (-not $c -or -not $c.Ui) { return }
+    $c.Ui.Hint.Text = $Text; $c.Ui.Hint.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+}
+
+function Close-CallWindow {
+    $c = $script:Call; if (-not $c) { return }
+    if ($c.Ui) { $w = $c.Ui.Win; $c.Ui = $null; try { $w.Close() } catch {} }
+    if (-not (Test-InCall)) { $script:Call = $null }
+}
+
+function Start-Ring {
+    if ($TestAudio) { return }
+    try { $script:Ringer = New-Object System.Media.SoundPlayer($RingFile); $script:Ringer.PlayLooping() } catch { $script:Ringer = $null; [System.Media.SystemSounds]::Asterisk.Play() }
+}
+function Stop-Ring { if ($script:Ringer) { try { $script:Ringer.Stop() } catch {}; $script:Ringer = $null } }
+
+function Format-Duration([TimeSpan]$t) { '{0}:{1:00}' -f [int][Math]::Floor($t.TotalMinutes), $t.Seconds }
+
+# Finish the call: stop audio and ringing, write history, show the result
+function Complete-Call([string]$Status, [string]$History, [switch]$CallBack, [switch]$Stay) {
+    $c = $script:Call; if (-not $c -or $c.State -eq 'ended') { return }
+    Stop-Ring
+    if ($c.Engine) {
+        $c.Engine.Stop()
+        if ($TestAudio) { $History += "  [test: sent $($c.Engine.FramesSent), received $($c.Engine.FramesReceived), tone $(if ($c.Engine.ToneOk) { 'ok' } else { 'MISSING' })]" }
+    }
+    $c.State = 'ended'; $c.CallBack = [bool]$CallBack
+    if ($History) { Write-History $History }
+    Set-CallHint ''
+    Set-CallUi $Status
+    $c.CloseAt = if ($Stay) { $null } else { (Get-Date).AddSeconds(4) }
+    if (-not $c.Ui) { $script:Call = $null }
+}
+
+function New-CallState([string]$Pc, [string]$Name, [string]$Ip, [string]$Id, [string]$Role, [string]$State) {
+    Close-CallWindow
+    $script:Call = @{ Pc = $Pc; Name = $Name; Ip = $Ip; Id = $Id; Role = $Role; State = $State; Since = Get-Date
+                      Engine = $null; Answered = $null; Ui = $null; CloseAt = $null; CallBack = $false; MicChecked = $false }
+}
+
+# Call button: ring that person
+function Start-Call($pe) {
+    if (-not $pe) { return }
+    if (Test-InCall) { [void][System.Windows.MessageBox]::Show('You are already in a call.', $AppName, 'OK', 'Information'); return }
+    if (-not $pe.Call) { [void][System.Windows.MessageBox]::Show("$($pe.Name) can't take calls yet (their PC needs the new version of Office Messenger).", $AppName, 'OK', 'Information'); return }
+    if (-not (Initialize-CallEngine)) { return }
+    $bytes = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $id = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    New-CallState $pe.Pc $pe.Name $pe.Ip $id 'caller' 'outgoing'
+    Show-CallWindow 'Calling...'; Update-Ui
+    switch (Send-OfficePacket $pe.Ip (New-Packet2 'call' $pe.Pc $id)) {
+        'OK'    { Set-CallUi 'Ringing...' }
+        'BUSY'  { Complete-Call "$($pe.Name) is in another call" "Called $($pe.Name) - busy in another call" -CallBack -Stay }
+        'WRONG' { Complete-Call 'Address changed - try again in a moment' '' -CallBack -Stay; Find-People }
+        default { Complete-Call "Couldn't reach their PC" "Called $($pe.Name) - couldn't reach their PC" -CallBack -Stay }
+    }
+}
+
+# Answer button
+function Approve-Call {
+    $c = $script:Call; if (-not $c -or $c.State -ne 'incoming') { return }
+    Stop-Ring
+    if (-not (Initialize-CallEngine)) { Stop-Call; return }
+    Set-CallUi 'Connecting...'; Update-Ui
+    $client = if ($Bind -in 'Any', 'Loopback') { New-Object Net.Sockets.TcpClient }
+              else { New-Object Net.Sockets.TcpClient((New-Object Net.IPEndPoint([Net.IPAddress]::Parse($Bind), 0))) }
+    try {
+        if (-not $client.ConnectAsync($c.Ip, $Port).Wait(2500)) { throw 'no connection' }
+        $s = $client.GetStream(); $s.ReadTimeout = 4000; $s.WriteTimeout = 4000
+        $line = [Text.Encoding]::UTF8.GetBytes((New-Packet2 'callgo' $c.Pc $c.Id) + "`n")
+        $s.Write($line, 0, $line.Length)
+        # read the answer byte by byte: the caller's audio follows right after it on the same connection
+        $ans = New-Object Text.StringBuilder
+        while ($true) { $b = $s.ReadByte(); if ($b -lt 0 -or $b -eq 10 -or $ans.Length -gt 10) { break }; if ($b -ne 13) { [void]$ans.Append([char]$b) } }
+        if ($ans.ToString() -ne 'OK') { throw 'refused' }
+        Start-CallAudio $client
+    } catch {
+        $client.Close()
+        Complete-Call "Couldn't connect - they may have hung up" "Missed call from $($c.Name) (couldn't connect)" -CallBack -Stay
+    }
+}
+
+function Start-CallAudio($Client) {
+    $c = $script:Call
+    $k = Get-CallKeys $c.Id
+    $c.Engine = New-Object OmCall($Client, $k.Enc, $k.Mac, ($c.Role -eq 'caller'), [bool]$TestAudio)
+    $c.Engine.Start()
+    $c.State = 'active'; $c.Answered = Get-Date
+    Set-CallUi '0:00'
+    if ($c.Engine.NoMicrophone) { Set-CallHint "No microphone found - $($c.Name) can't hear you. You can still listen." }
+    elseif ($c.Engine.NoSpeaker) { Set-CallHint 'No speaker or headphones found - you will not hear the other person.' }
+}
+
+# Decline / Cancel / End call button (also closing the call window)
+function Stop-Call {
+    $c = $script:Call; if (-not $c) { return }
+    switch ($c.State) {
+        'incoming' { Stop-Ring; [void](Send-OfficePacket $c.Ip (New-Packet2 'callno' $c.Pc $c.Id)); Complete-Call 'Declined' "Declined a call from $($c.Name)"; $c.CloseAt = Get-Date }
+        'outgoing' { [void](Send-OfficePacket $c.Ip (New-Packet2 'callend' $c.Pc $c.Id)); Complete-Call 'Cancelled' "Called $($c.Name) - cancelled"; $c.CloseAt = Get-Date }
+        'active'   { Complete-Call "Call ended  $([char]0x00B7)  $(Format-Duration ((Get-Date) - $c.Answered))" "Call with $($c.Name) ($(Format-Duration ((Get-Date) - $c.Answered)))" }
+    }
+}
+
+function Switch-Mute {
+    $c = $script:Call; if (-not $c -or -not $c.Engine) { return }
+    $c.Engine.Muted = -not $c.Engine.Muted
+    $c.Ui.MuteText.Text = if ($c.Engine.Muted) { 'Unmute' } else { 'Mute' }
+    $c.Ui.MuteBtn.Background = New-Brush $(if ($c.Engine.Muted) { '#FEE2E2' } else { '#FFFFFF' })
+}
+
+# Call packets from the network (always v2). Returns $true if the connection now carries the call's audio.
+function Receive-CallPacket($p, [string]$Ip, $W, $Client) {
+    if ($p.v -ne 2 -or -not $SeenIds.Add($p.id)) { $W.WriteLine('NO'); return $false }
+    $c = $script:Call
+    $same = $c -and $c.Pc -eq $p.pc -and $c.Id -eq $p.text
+    switch ($p.type) {
+        'call' {
+            if ($p.text -notmatch '^[0-9a-f]{32}$') { $W.WriteLine('NO'); return $false }
+            if (Test-InCall) { $W.WriteLine('BUSY'); Write-History "Missed call from $($p.name) (you were in another call)"; return $false }
+            $W.WriteLine('OK')
+            Set-Peer $p $Ip
+            New-CallState $p.pc $p.name $Ip $p.text 'callee' 'incoming'
+            Show-CallWindow 'is calling you...'
+            Start-Ring
+        }
+        'callgo' {
+            if ($same -and $c.State -eq 'outgoing') { $W.WriteLine('OK'); Start-CallAudio $Client; return $true }
+            $W.WriteLine('NO')
+        }
+        'callno' {
+            $W.WriteLine('OK')
+            if ($same -and $c.State -eq 'outgoing') { Complete-Call "$($c.Name) declined" "Called $($c.Name) - declined" -CallBack -Stay }
+        }
+        'callend' {
+            $W.WriteLine('OK')
+            if ($same -and $c.State -eq 'incoming') { Complete-Call 'Missed call' "Missed call from $($c.Name)" -CallBack -Stay }
+        }
+        default { $W.WriteLine('NO') }
+    }
+    $false
+}
+
+# Every tick: ringing timeouts, call timer, microphone hints, hang-ups from the other side
+function Update-Call {
+    $c = $script:Call; if (-not $c) { return }
+    $now = Get-Date
+    switch ($c.State) {
+        'incoming' { if (($now - $c.Since).TotalSeconds -ge $CallTimeout + 5) { Complete-Call 'Missed call' "Missed call from $($c.Name)" -CallBack -Stay } }
+        'outgoing' {
+            if (($now - $c.Since).TotalSeconds -ge $CallTimeout) {
+                [void](Send-OfficePacket $c.Ip (New-Packet2 'callend' $c.Pc $c.Id))
+                Complete-Call 'No answer' "Called $($c.Name) - no answer" -CallBack -Stay
+            }
+        }
+        'active' {
+            $len = Format-Duration ($now - $c.Answered)
+            if ($c.Engine.Ended) {
+                $why = if ($c.Engine.EndReason -and $c.Engine.EndReason -ne 'Call ended') { $c.Engine.EndReason } else { 'Call ended' }
+                Complete-Call "$why  $([char]0x00B7)  $len" "Call with $($c.Name) ($len)$(if ($why -ne 'Call ended') { " - $why" })"
+                return
+            }
+            if ($c.Ui) { $c.Ui.St.Text = "$len$(if ($c.Engine.Muted) { "   $([char]0x00B7)   muted" })" }
+            if (-not $c.MicChecked -and ($now - $c.Answered).TotalSeconds -ge 5) {
+                $c.MicChecked = $true
+                if (-not $c.Engine.NoMicrophone -and -not $TestAudio -and $c.Engine.MicPeak -le 2) {
+                    Set-CallHint "Your microphone sends no sound. Check it is plugged in and allowed: Settings > Privacy > Microphone > 'Let desktop apps access your microphone'."
+                }
+            }
+        }
+        'ended' { if ($c.CloseAt -and $now -ge $c.CloseAt) { Close-CallWindow } }
+    }
+}
+
 # ---------------------------------------------------------------- preview (testing only)
 
 function Save-WindowPng($Win, [string]$Path) {
@@ -1088,7 +1759,8 @@ function Save-WindowPng($Win, [string]$Path) {
     $w = [int][Math]::Ceiling($el.ActualWidth + $m.Left + $m.Right); $h = [int][Math]::Ceiling($el.ActualHeight + $m.Top + $m.Bottom)
     $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($w, $h, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
     $bg = New-Object System.Windows.Media.DrawingVisual
-    $dc = $bg.RenderOpen(); $dc.DrawRectangle((New-Brush '#CBD5E1'), $null, (New-Object System.Windows.Rect(0, 0, $w, $h))); $dc.Close()
+    $back = if ($Win.Background -is [System.Windows.Media.SolidColorBrush] -and $Win.Background.Color.A -eq 255) { $Win.Background } else { New-Brush '#CBD5E1' }
+    $dc = $bg.RenderOpen(); $dc.DrawRectangle($back, $null, (New-Object System.Windows.Rect(0, 0, $w, $h))); $dc.Close()
     $rtb.Render($bg)
     $rtb.Render($el)
     $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
@@ -1099,7 +1771,7 @@ function Save-WindowPng($Win, [string]$Path) {
 
 # ---------------------------------------------------------------- network
 
-$Peers   = @{}   # pc name -> Pc, Name, Ip, Seen, Caps (1 = older version, 2 = v1.2+), Ver, Pic (photo fingerprint), Away
+$Peers   = @{}   # pc name -> Pc, Name, Ip, Seen, Caps (1 = older version, 2 = v1.2+), Ver, Pic (photo fingerprint), Away, Call (v1.4+)
 $SeenIds = New-Object 'System.Collections.Generic.HashSet[string]'
 $script:Broadcasts = @()
 $script:BroadcastsAt = [DateTime]::MinValue
@@ -1132,7 +1804,7 @@ if ($Preview) {
     foreach ($nm in 'Anita - Accounts', 'Arjun - Sales', 'Ravi - Support', 'Karthik - Developer', 'Meera - HR', 'Divya - Design') {
         $i++
         $Peers["PC-0$i"] = [pscustomobject]@{ Pc = "PC-0$i"; Name = $nm; Ip = '127.0.0.1'; Seen = Get-Date; Caps = $(if ($i -eq 4) { 1 } else { 2 })
-                                              Ver = $AppVersion; Pic = $samples[$nm]; Away = ($i -eq 1) }
+                                              Ver = $AppVersion; Pic = $samples[$nm]; Away = ($i -eq 1); Call = ($i -ne 4) }
     }
     $Peers['SALES-01'] = $Peers['PC-02']   # the pop-up samples come from "SALES-01"
     Show-Message (& $fake 'Arjun - Sales' 'Please come to my desk, need to discuss the client report.') '127.0.0.1' (Join-Path $Preview 'popup-message.png')
@@ -1147,6 +1819,11 @@ if ($Preview) {
     $ui.Msg.Text = 'Please come to my desk'
     Set-Status "$([char]0x2713)  Delivered to Anita - Accounts, Arjun - Sales`n      (Anita - Accounts is away - the message waits on their screen)" 'ok'
     Save-WindowPng $ui.Win (Join-Path $Preview 'send-window.png')
+    New-CallState 'PC-05' 'Meera - HR' '127.0.0.1' '' 'callee' 'incoming'
+    Show-CallWindow 'is calling you...' (Join-Path $Preview 'call-incoming.png')
+    New-CallState 'PC-02' 'Arjun - Sales' '127.0.0.1' '' 'caller' 'active'
+    Show-CallWindow '2:41' (Join-Path $Preview 'call-active.png')
+    $script:Call = $null
     Show-ProfileDialog (Join-Path $Preview 'profile.png') (New-SamplePhoto '#C4B5FD' '#7C3AED')
     return
 }
@@ -1195,12 +1872,12 @@ function Send-Udp([string]$Json, [string[]]$To) {
 function Set-Peer($p, [string]$Ip) {
     if ($p.pc -eq $MyPc) { return }
     $old = $Peers[$p.pc]
-    $pic = if ($old) { $old.Pic } else { '' }; $away = if ($old) { $old.Away } else { $false }
-    if ($p.type -in 'hello', 'hello?', 'bye') { $c = Read-Caps $p.text; $caps = $c.Caps; $ver = $c.Ver; $pic = $c.Pic; $away = $c.Away }   # announcement
+    $pic = if ($old) { $old.Pic } else { '' }; $away = if ($old) { $old.Away } else { $false }; $call = if ($old) { $old.Call } else { $false }
+    if ($p.type -in 'hello', 'hello?', 'bye') { $c = Read-Caps $p.text; $caps = $c.Caps; $ver = $c.Ver; $pic = $c.Pic; $away = $c.Away; $call = $c.Call }   # announcement
     elseif ($p.v -eq 2) { $caps = 2; $ver = $p.ver }
     elseif ($old -and $old.Caps -ge 2) { $caps = $old.Caps; $ver = $old.Ver }   # v1.2+ PC that hadn't heard our hello yet
     else { $caps = 1; $ver = '' }                                                # older version
-    $Peers[$p.pc] = [pscustomobject]@{ Pc = $p.pc; Name = $p.name; Ip = $Ip; Seen = Get-Date; Caps = $caps; Ver = $ver; Pic = $pic; Away = $away }
+    $Peers[$p.pc] = [pscustomobject]@{ Pc = $p.pc; Name = $p.name; Ip = $Ip; Seen = Get-Date; Caps = $caps; Ver = $ver; Pic = $pic; Away = $away; Call = $call }
     if ($ver) { Set-NewerVersion $ver " on $($p.name)'s PC ($($p.pc))" }
 }
 
@@ -1218,6 +1895,7 @@ function Invoke-Poll {
     }
     while ($Tcp.Pending()) {
         $client = $Tcp.AcceptTcpClient()
+        $keepOpen = $false
         try {
             $ip = $client.Client.RemoteEndPoint.Address.ToString()
             $s = $client.GetStream(); $s.ReadTimeout = 3000; $s.WriteTimeout = 3000
@@ -1226,6 +1904,7 @@ function Invoke-Poll {
             $p = Read-Packet ($r.ReadLine())
             if (-not $p) { $w.WriteLine('NO'); continue }
             if ($p.v -eq 2 -and $p.to -ne $MyPc) { $w.WriteLine('WRONG'); continue }   # meant for another PC
+            if ($p.type -in 'call', 'callgo', 'callno', 'callend') { $keepOpen = @(Receive-CallPacket $p $ip $w $client)[-1] -eq $true; continue }
             if ($p.type -eq 'getpic') {                                                 # someone wants our photo
                 if ($script:MyPhotoHash -and (Test-Path -LiteralPath $PhotoFile)) { $w.WriteLine('OK'); $w.WriteLine([Convert]::ToBase64String([IO.File]::ReadAllBytes($PhotoFile))) }
                 else { $w.WriteLine('NO') }
@@ -1242,7 +1921,7 @@ function Invoke-Poll {
             if ($p.type -eq 'ping') { $w.WriteLine("VER $AppVersion"); continue }      # status check tool
             if (-not $SeenIds.Add($p.id)) { continue }   # duplicate
             if ($p.type -in 'msg', 'reply') { Set-Peer $p $ip; Show-Message $p $ip }
-        } catch {} finally { $client.Close() }
+        } catch {} finally { if (-not $keepOpen) { $client.Close() } }
     }
 }
 
@@ -1251,6 +1930,7 @@ function Invoke-Poll {
 function Set-TrayText { $t = "$AppName - $MyName"; $script:Tray.Text = $t.Substring(0, [Math]::Min(63, $t.Length)) }
 
 function Stop-Messenger {
+    if (Test-InCall) { Stop-Call }
     Send-Udp (New-Packet 'bye') $script:Broadcasts
     $script:Tray.Visible = $false
     $script:Tray.Dispose()
@@ -1430,11 +2110,14 @@ $script:MiUpdate.Visible = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $miSend = $menu.Items.Add('Send a message', $null, { Show-SendWindow })
 $miSend.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
-[void]$menu.Items.Add('Message history', $null, {
+[void]$menu.Items.Add('Message history (last 24 hours)', $null, {
+    Remove-OldHistory
     if (Test-Path -LiteralPath $LogFile) { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" }
     else { [void][System.Windows.MessageBox]::Show('No messages yet.', $AppName) }
 })
 [void]$menu.Items.Add('My profile (name and photo)', $null, { Show-ProfileDialog })
+$script:MiDark = $menu.Items.Add('Dark mode', $null, { Switch-Theme })
+$menu.Add_Opening({ Update-Theme; $script:MiDark.Checked = $script:Dark })
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void]$menu.Items.Add('Exit Office Messenger', $null, { Stop-Messenger })
 $script:Tray.ContextMenuStrip = $menu
@@ -1451,6 +2134,7 @@ $script:App.Add_DispatcherUnhandledException({ $_.Handled = $true; Write-History
 $script:LastHello = Get-Date
 $script:LastListUpdate = Get-Date
 $script:LastAwayCheck = Get-Date
+$script:LastHistoryClean = Get-Date
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(250)
 $timer.Add_Tick({
@@ -1461,7 +2145,9 @@ $timer.Add_Tick({
         if ($script:RefreshAt -and $now -ge $script:RefreshAt) { $script:RefreshAt = $null; Update-PeopleList; Set-Status '' }
         if ($script:SW -and ($now - $script:LastListUpdate).TotalSeconds -ge 5) { $script:LastListUpdate = $now; Update-PeopleList }
         Receive-UpdateCheck
+        Update-Call
         if (($now - $script:LastAwayCheck).TotalSeconds -ge 5) { $script:LastAwayCheck = $now; Update-Away; Receive-NextPhoto }
+        if (($now - $script:LastHistoryClean).TotalMinutes -ge 10) { $script:LastHistoryClean = $now; Remove-OldHistory }
         if ($now -ge $script:NextUpdateCheck) { $script:NextUpdateCheck = $now.AddHours(24); Start-UpdateCheck }
         if (($now - $script:LastHello).TotalSeconds -ge 60) {
             $script:LastHello = $now
@@ -1471,6 +2157,7 @@ $timer.Add_Tick({
     } catch { Write-History "Error: $($_.Exception.Message)" }
 })
 
+Remove-OldHistory   # also catches up after the PC was off
 Update-Broadcasts
 Send-Udp (New-Packet 'hello?' (Get-CapsText)) $script:Broadcasts   # announce ourselves and ask who is online
 $timer.Start()

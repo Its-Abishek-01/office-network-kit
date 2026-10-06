@@ -18,7 +18,8 @@ A manager sends *"Please come to my desk"*. The message pops up on top of everyt
 
 **Office Messenger**
 - Pop-up messages that appear **on top of every window**, with a sound
-- **One-click replies**, or type your own
+- **One-click replies**, or type your own, and answer a reply right in its pop-up (no chat window needed)
+- **Voice calls:** click the phone next to a person; they click **Answer**. Mute and End call during the call. Encrypted, office network only, no extra setup
 - **Urgent** messages: red pop-up with an alert sound
 - Quick messages: *Come to my desk*, *Call me*, *Meeting now*, *Check your email*
 - Send to one person, several people or **everyone**
@@ -28,7 +29,8 @@ A manager sends *"Please come to my desk"*. The message pops up on top of everyt
 - **Profiles:** everyone sets their own **name and photo** (click your avatar); photos appear in the Send list and on pop-ups
 - **Away status:** a person shows as **Away** when their PC is locked or idle for 5 minutes, so you know before you send
 - **One-click updates:** when a newer version exists, click **Update** and confirm the Windows prompt. The new version comes from another office PC that already has it (no internet needed) or from GitHub, and is installed **only if it carries the publisher's digital signature**
-- Starts with Windows and sits in the system tray; message history
+- **Dark mode:** follows the Windows setting, or switch with one click (moon / sun button in the Send window, or *Dark mode* in the tray menu)
+- Starts with Windows and sits in the system tray; message history of the **last 24 hours** (older messages are deleted automatically)
 
 **Office status check** (`tools\Check-Office.bat`)
 - One table of every PC on the network: messenger running (and which version), file sharing on or off
@@ -38,6 +40,10 @@ A manager sends *"Please come to my desk"*. The message pops up on top of everyt
 | Send window | My profile | Urgent message | Reply |
 |---|---|---|---|
 | <img src="docs/screenshots/send-window.png" width="260"> | <img src="docs/screenshots/profile.png" width="240"> | <img src="docs/screenshots/popup-urgent.png" width="260"> | <img src="docs/screenshots/popup-reply.png" width="260"> |
+
+| Incoming call | In a call (dark mode) | Dark mode |
+|---|---|---|
+| <img src="docs/screenshots/call-incoming.png" width="260"> | <img src="docs/screenshots/call-active-dark.png" width="260"> | <img src="docs/screenshots/send-window-dark.png" width="260"> |
 
 ## Requirements
 
@@ -87,9 +93,13 @@ OfficeMessenger.ps1          runs in the tray for the signed-in user (no console
  │                           always          : timestamp within 15 minutes, duplicate IDs ignored
  ├─ profiles (v1.3+)         announcements carry "pic=<photo fingerprint>;away=0|1";
  │                           others fetch a changed photo once ('getpic') and cache it
- └─ updates (v1.3+)          'getupdate' fetches the newer program from an office PC that has it,
-                             else from the latest GitHub release; installed only if its RSA-3072
-                             signature matches the public key built into the program and it is newer
+ ├─ updates (v1.3+)          'getupdate' fetches the newer program from an office PC that has it,
+ │                           else from the latest GitHub release; installed only if its RSA-3072
+ │                           signature matches the public key built into the program and it is newer
+ └─ calls (v1.4+)            announced as "call=1"; 'call' rings, 'callno' declines, 'callend' cancels;
+                             on Answer the callee opens a TCP connection to the caller ('callgo') that
+                             then carries the audio: 16 kHz voice in 20 ms frames, each AES-256-CBC
+                             encrypted and HMAC-signed with keys made for that one call
 ```
 
 - Encryption and signing keys are **derived from the office key**, so nothing new has to be distributed when updating.
@@ -111,6 +121,7 @@ OfficeMessenger.ps1          runs in the tray for the signed-in user (no console
 | `Name` | the PC name | Display name others see |
 | `UpdateCheck` | `true` | Once a day, ask GitHub for the latest release. Set to `false` for no internet access at all (other PCs' announcements still tell you about newer versions). |
 | `AwayMinutes` | `5` | Minutes without mouse or keyboard input before showing as Away (a locked PC is Away at once) |
+| `Theme` | `Auto` | `Auto` follows the Windows *app mode* (light/dark); `Light` or `Dark` once someone clicks the moon / sun button |
 
 **Command-line options** for `OfficeMessenger.ps1`:
 
@@ -136,6 +147,9 @@ Please read this before using it in your office.
 | **Clocks** | A PC whose clock is more than 15 minutes off will have its messages rejected. |
 | **Replay window** | Seen message IDs are kept in memory only, so a captured message could be replayed to a PC that restarted within the 15-minute window. |
 | **Online only** | A PC receives messages only while it is on and someone is signed in. Messages to offline PCs aren't queued. |
+| **Calls need v1.4+ on both PCs** | The phone button only appears next to people whose PC can take calls. One call at a time; a second caller hears "busy". |
+| **Calls: microphone and echo** | Windows must allow desktop apps to use the microphone (*Settings → Privacy → Microphone*). There is no echo cancelling: with speakers instead of a headset, the other person may hear themselves. |
+| **History is kept 24 hours** | Message history older than 24 hours is deleted automatically (also after the PC was off). |
 | **Update check** | Once a day the messenger asks `api.github.com` for the latest release (no data about you or your office is sent). Turn it off with `"UpdateCheck": false`. |
 | **Antivirus** | A hidden PowerShell script listening on the network can trigger some antivirus products. Allow `C:\ProgramData\OfficeMessenger` if needed. |
 

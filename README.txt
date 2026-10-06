@@ -49,10 +49,17 @@ USING OFFICE MESSENGER
   - Quick messages: Come to my desk, Call me, Meeting now, Check your email.
   - Urgent = red pop-up with alert sound.
   - The person can reply with one click (Coming now / Give me 5 min / OK, seen)
-    or type a reply.
+    or type a reply. A reply pop-up has a reply box too, to answer back.
+  - Voice call: click the green phone next to a person. They click Answer.
+    During the call: Mute and End call. Both PCs need v1.4 or newer.
+    A headset works best (with speakers the other person may hear an echo).
+    If the microphone stays silent: Settings > Privacy > Microphone >
+    turn on "Let desktop apps access your microphone".
+  - Dark mode: click the moon at the top of the Send window (sun = back to light).
   - Click your own picture at the top to set your name and photo.
   - Amber "Away" = that PC is locked or nobody touched it for 5 minutes.
-  - Right-click the icon: Message history, My profile, Update now, Exit.
+  - Right-click the icon: Message history (last 24 hours), My profile,
+    Dark mode, Update now, Exit.
   - A PC only receives messages while it is switched on and someone is signed in.
 
 SHARING THIS KIT WITH SOMEONE ELSE
