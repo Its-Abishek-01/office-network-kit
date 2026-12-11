@@ -167,6 +167,7 @@ Run **`tools\Check-Office.bat`** first: it shows the state of every PC.
 | *"Windows protected your PC"* | Click **More info → Run anyway** |
 | *"'powershell' is not recognized"* | Use v1.1 or later of the kit (calls PowerShell by its full path) |
 | A console window stays open and closing it stops the messenger | Re-run the setup with v1.1 or later (starts the messenger with no window) |
+| *"Unable to save shortcut"* during setup | Use the latest kit and re-run `Setup-This-PC.bat`. It creates missing shortcut folders and uses Windows' configured locations. If the error remains, check write permissions on the folder named in the error. |
 | A PC isn't in the Send list | Is Office Messenger running there (blue icon near the clock)? Is it on the same network? Click **Refresh**. |
 | *"NOT delivered"* | That PC is off, asleep, or nobody is signed in |
 | *"address changed, refreshing"* | PCs got new IP addresses (router restart). Wait a moment and send again. |

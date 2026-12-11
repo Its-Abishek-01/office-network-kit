@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.4.1
+
+Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.
+
+### Added
+- **"Can't receive" in the people list.** A PC that announces itself but does not accept messages (usually its firewall) is greyed out with a red *Can't receive* label instead of *Online*, and a failed send tells you to run `Setup-This-PC.bat` on that PC.
+
+### Fixed
+- **Busy PCs no longer show "Not delivered" for messages that arrived.** When there is no answer, the sender waits longer and tries once more with the same message. The receiver ignores duplicates, so there is no second pop-up.
+- Setup and update create missing shortcut folders and use Windows' configured Startup, Start menu and public Desktop locations. Restart after an in-app update and uninstall use the same locations.
+- Setup reports an incomplete installation when files were copied but a later step failed, with instructions to rerun setup.
+
 ## v1.4.0
 
 Compatible with v1.0 - v1.3: PCs can be updated one at a time and keep messaging each other. Calls work between PCs that both have this version.

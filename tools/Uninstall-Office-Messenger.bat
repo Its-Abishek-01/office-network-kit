@@ -20,9 +20,9 @@ Write-Host "=== Remove Office Messenger ===" -ForegroundColor Cyan
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*OfficeMessenger.ps1*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Remove-Item -LiteralPath "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\Office Messenger.lnk",
-                         "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Office Messenger.lnk",
-                         "$env:PUBLIC\Desktop\Office Messenger.lnk" -Force -ErrorAction SilentlyContinue
+foreach ($folder in 'CommonStartup', 'CommonPrograms', 'CommonDesktopDirectory') {
+    Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath($folder)) 'Office Messenger.lnk') -Force -ErrorAction SilentlyContinue
+}
 Get-NetFirewallRule -DisplayName 'Office Messenger*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 Remove-Item -LiteralPath "$env:ProgramData\OfficeMessenger" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "  [OK]   Office Messenger removed (message history in each user's AppData is kept)" -ForegroundColor Green

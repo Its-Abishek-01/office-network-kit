@@ -73,6 +73,7 @@ $office = @($ip)
 $who = (Read-Host "  Who uses this PC / where is it? (e.g. Priya - Accounts)").Trim()
 $newName = $null
 $messengerInstalled = $false
+$messengerFilesCopied = $false
 
 # ================================================================ 1. Network sharing
 Step '1. Network sharing'
@@ -117,7 +118,7 @@ if (Ask-YesNo 'Set up network sharing on this PC?') {
 
 # ================================================================ 2. Office Messenger
 Step '2. Office Messenger'
-$desktopLnk = "$env:PUBLIC\Desktop\Office Messenger.lnk"
+$desktopLnk = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Office Messenger.lnk'
 if (Ask-YesNo 'Install Office Messenger on this PC?') {
     $src = Join-Path $Kit 'messenger'
     $dst = "$env:ProgramData\OfficeMessenger"
@@ -154,6 +155,7 @@ if (Ask-YesNo 'Install Office Messenger on this PC?') {
             Copy-Item -LiteralPath (Join-Path $src 'OfficeMessenger.ps1'), (Join-Path $src 'messenger-key.txt') -Destination $dst -Force -ErrorAction Stop
             # the release signature lets this PC pass the program on to other office PCs ("Update now")
             if (Test-Path -LiteralPath (Join-Path $src 'OfficeMessenger.ps1.sig')) { Copy-Item -LiteralPath (Join-Path $src 'OfficeMessenger.ps1.sig') -Destination $dst -Force -ErrorAction Stop }
+            $messengerFilesCopied = $true
             & $PS -NoProfile -ExecutionPolicy Bypass -File "$dst\OfficeMessenger.ps1" -MakeIcon "$dst\OfficeMessenger.ico"
             Ok "Program copied to $dst"
 
@@ -188,11 +190,13 @@ if (Ask-YesNo 'Install Office Messenger on this PC?') {
 
             $ws = New-Object -ComObject WScript.Shell
             $links = @(
-                @{ Path = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\Office Messenger.lnk"; Extra = '' },
+                @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Office Messenger.lnk'); Extra = '' },
                 @{ Path = $desktopLnk; Extra = '-Show' },
-                @{ Path = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Office Messenger.lnk"; Extra = '-Show' }
+                @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Office Messenger.lnk'); Extra = '-Show' }
             )
             foreach ($lnk in $links) {
+                # WScript cannot save a shortcut if its parent folder is missing.
+                New-Item -ItemType Directory -Path (Split-Path -Parent $lnk.Path) -Force -ErrorAction Stop | Out-Null
                 $s = $ws.CreateShortcut($lnk.Path)
                 if ($headless) {
                     $s.TargetPath = $conhost
@@ -209,7 +213,10 @@ if (Ask-YesNo 'Install Office Messenger on this PC?') {
             }
             Ok "Starts with Windows; shortcut on the Desktop and Start menu"
             $messengerInstalled = $true
-        } catch { Fail "Messenger install failed: $($_.Exception.Message)" }
+        } catch {
+            Fail "Messenger install failed: $($_.Exception.Message)"
+            if ($messengerFilesCopied) { Warn "Some installation steps completed. Fix the error above and run Setup-This-PC.bat again." }
+        }
     }
 } else { Write-Host "  Skipped." }
 
@@ -233,7 +240,7 @@ Write-Host "==================================================" -ForegroundColor
 Write-Host "  PC name   : $shownName"
 Write-Host "  IP        : $($ip.IPAddress)"
 Write-Host "  User      : $who"
-Write-Host "  Messenger : $(if ($messengerInstalled) { 'installed' } else { 'not installed' })"
+Write-Host "  Messenger : $(if ($messengerInstalled) { 'installed' } elseif ($messengerFilesCopied) { 'incomplete - run setup again' } else { 'not installed' })"
 Write-Host "  Open from other PCs:  \\$($ip.IPAddress)"
 if ($newName) { Write-Host "  RESTART this PC when convenient to apply the new name." -ForegroundColor Yellow }
 Write-Host "==================================================" -ForegroundColor Cyan

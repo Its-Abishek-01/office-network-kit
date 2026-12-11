@@ -72,11 +72,12 @@ try {
     $conhost  = "$env:SystemRoot\System32\conhost.exe"
     $psArgs   = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Dst\OfficeMessenger.ps1`""
     $headless = ([Environment]::OSVersion.Version.Build -ge 17763) -and (Test-Path $conhost)
-    $startup  = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\Office Messenger.lnk"
+    $startup  = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Office Messenger.lnk'
     $ws = New-Object -ComObject WScript.Shell
     foreach ($lnk in @(@{ Path = $startup; Extra = '' },
-                       @{ Path = "$env:PUBLIC\Desktop\Office Messenger.lnk"; Extra = '-Show' },
-                       @{ Path = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Office Messenger.lnk"; Extra = '-Show' })) {
+                       @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Office Messenger.lnk'); Extra = '-Show' },
+                       @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Office Messenger.lnk'); Extra = '-Show' })) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $lnk.Path) -Force -ErrorAction Stop | Out-Null
         $s = $ws.CreateShortcut($lnk.Path)
         if ($headless) { $s.TargetPath = $conhost; $s.Arguments = "--headless `"$PS`" $psArgs $($lnk.Extra)".Trim() }
         else           { $s.TargetPath = $PS;      $s.Arguments = "$psArgs $($lnk.Extra)".Trim() }

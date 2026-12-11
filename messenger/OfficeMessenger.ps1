@@ -24,7 +24,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.4.0'
+$AppVersion    = '1.4.1'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
@@ -247,12 +247,12 @@ function ConvertTo-Version([string]$s) {
 }
 
 # Sends one packet over TCP. Returns the other PC's answer: 'OK', 'NO', 'WRONG' (not the intended PC) or $null (no answer)
-function Send-OfficePacket([string]$Ip, [string]$Json) {
+function Send-OfficePacket([string]$Ip, [string]$Json, [int]$ReadTimeout = 4000) {
     $c = if ($Bind -in 'Any', 'Loopback') { New-Object Net.Sockets.TcpClient }
          else { New-Object Net.Sockets.TcpClient((New-Object Net.IPEndPoint([Net.IPAddress]::Parse($Bind), 0))) }   # testing: send from our own test address
     try {
         if (-not $c.ConnectAsync($Ip, $Port).Wait(2500)) { return $null }
-        $s = $c.GetStream(); $s.ReadTimeout = 4000; $s.WriteTimeout = 4000
+        $s = $c.GetStream(); $s.ReadTimeout = $ReadTimeout; $s.WriteTimeout = 4000
         $w = New-Object IO.StreamWriter($s, (New-Object Text.UTF8Encoding($false))); $w.AutoFlush = $true
         $w.WriteLine($Json)
         $r = New-Object IO.StreamReader($s, [Text.Encoding]::UTF8)
@@ -323,7 +323,7 @@ if ($ApplyUpdate) {
     } catch { "ERROR:$($_.Exception.Message)" }
     try { Remove-Item -LiteralPath $ApplyUpdate -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 
-    $startup = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\Office Messenger.lnk"
+    $startup = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Office Messenger.lnk'
     $default = $ConfigDir -eq "$env:ProgramData\OfficeMessenger" -and $Bind -eq 'Any'
     if ($default -and (Test-Path -LiteralPath $startup)) {
         Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList "`"$startup`""     # starts as the signed-in user
@@ -913,6 +913,30 @@ $QuickMessages = 'Come to my desk', 'Call me', 'Meeting now', 'Check your email'
 $script:SW = $null
 $script:RefreshAt = $null
 
+# Can we actually reach each PC's message port? A PC can announce itself (UDP) while its firewall blocks messages (TCP).
+$script:Reach = @{}            # pc name -> $true / $false (missing = not checked yet)
+$script:Probes = @{}           # pc name -> a connection test in progress (never blocks the window)
+$script:LastReachCheck = [datetime]::MinValue
+function Update-Reach {
+    $now = Get-Date
+    foreach ($pc in @($script:Probes.Keys)) {
+        $pr = $script:Probes[$pc]
+        if ($pr.Task.IsCompleted -or ($now - $pr.Started).TotalMilliseconds -ge 2500) {
+            $script:Reach[$pc] = ($pr.Task.Status -eq 'RanToCompletion') -and $pr.Client.Connected
+            try { $pr.Client.Close() } catch {}
+            $script:Probes.Remove($pc)
+        }
+    }
+    if ($script:SW -and ($now - $script:LastReachCheck).TotalSeconds -ge 10) {
+        $script:LastReachCheck = $now
+        foreach ($pe in @($Peers.Values)) {
+            if (($now - $pe.Seen).TotalSeconds -ge $OnlineSeconds -or $script:Probes.ContainsKey($pe.Pc)) { continue }
+            try { $c = New-Object Net.Sockets.TcpClient; $script:Probes[$pe.Pc] = @{ Client = $c; Task = $c.ConnectAsync($pe.Ip, $Port); Started = $now } } catch {}
+        }
+    }
+}
+function Test-CantReceive([string]$Pc) { $script:Reach.ContainsKey($Pc) -and -not $script:Reach[$Pc] }
+
 function Get-MeText {
     $s = "Signed in as $MyName  ($MyPc)   $([char]0x00B7)   v$AppVersion"
     if ($script:NewerVersion) { $s += "   $([char]0x00B7)   v$($script:NewerVersion) available" }
@@ -926,7 +950,12 @@ function New-PersonRow($pe) {
         $row.FindName('Dot').Fill = New-Brush '#F59E0B'
         $row.FindName('State').Text = 'Away'; $row.FindName('State').Foreground = New-Brush '#B45309'
     }
-    if ($pe.Call) {
+    if (Test-CantReceive $pe.Pc) {
+        $row.FindName('Dot').Fill = New-Brush '#94A3B8'
+        $row.FindName('State').Text = "Can't receive"; $row.FindName('State').Foreground = New-Brush '#B91C1C'
+        $row.ToolTip = "Office Messenger is open on $($pe.Name)'s PC, but messages can't get through (usually its firewall). Ask them to run Setup-This-PC.bat."
+    }
+    if ($pe.Call -and -not (Test-CantReceive $pe.Pc)) {
         $cb = $row.FindName('CallBtn'); $cb.Visibility = 'Visible'; $cb.ToolTip = "Call $($pe.Name)"; $cb.Tag = $pe.Pc
         $cb.Add_Click({ Start-Call $Peers[[string]$this.Tag] })
     }
@@ -961,7 +990,7 @@ function Update-PeopleList {
     $onlinePcs = @($online | ForEach-Object { $_.Pc })
     foreach ($s in @($ui.Selected)) { if ($onlinePcs -notcontains $s) { [void]$ui.Selected.Remove($s) } }
 
-    $sig = ($shown | ForEach-Object { "$($_.Pc)=$($_.Name)=$($_.Caps)=$($_.Ver)=$($_.Away)=$($_.Call)=$($_.Pic)=$(Test-PhotoCached $_.Pic)" }) -join '|'
+    $sig = ($shown | ForEach-Object { "$($_.Pc)=$($_.Name)=$($_.Caps)=$($_.Ver)=$($_.Away)=$($_.Call)=$($_.Pic)=$(Test-PhotoCached $_.Pic)=$(Test-CantReceive $_.Pc)" }) -join '|'
     if ($sig -ne $ui.LastSig) {
         $ui.Rebuilding = $true
         $ui.People.Items.Clear()
@@ -1003,7 +1032,10 @@ function Invoke-Send {
     foreach ($t in $targets) {
         # encrypted + addressed for v1.2+ PCs; the old format for PCs that haven't been updated yet
         $json = if ($t.Caps -ge 2) { New-Packet2 'msg' $t.Pc $text $urgent } else { New-Packet 'msg' $text $urgent }
-        switch (Send-OfficePacket $t.Ip $json) {
+        $ans = Send-OfficePacket $t.Ip $json
+        # no answer: the other PC may just be busy (it answers from a timer) - same packet again, longer wait; its duplicate check prevents a second pop-up
+        if ($null -eq $ans) { $ans = Send-OfficePacket $t.Ip $json 12000 }
+        switch ($ans) {
             'OK'    { $ok += $t.Name; if ($t.Caps -lt 2) { $plain += $t.Name } }
             'WRONG' { $moved += $t.Name }      # another PC now has that IP (e.g. after a router restart)
             default { $bad += $t.Name }
@@ -1018,6 +1050,8 @@ function Invoke-Send {
     if ($awayOk.Count) { $lines += "      ($($awayOk -join ', ') $(if ($awayOk.Count -gt 1) { 'are' } else { 'is' }) away - the message waits on their screen)" }
     if ($moved.Count) { $lines += "$([char]0x2715)  Not delivered - address changed, refreshing; send again in a moment: " + ($moved -join ', ') }
     if ($bad.Count)   { $lines += "$([char]0x2715)  Not delivered (PC off?): " + ($bad -join ', ') }
+    $blocked = @($targets | Where-Object { $bad -contains $_.Name -and (Test-CantReceive $_.Pc) } | ForEach-Object { $_.Name })
+    if ($blocked.Count) { $lines += "      (Messenger is open on $($blocked -join ', '), but its firewall blocks messages - run Setup-This-PC.bat there)" }
     $bad += $moved
     Set-Status ($lines -join "`n") $(if ($bad.Count) { 'error' } else { 'ok' })
     if (-not $bad.Count) { $ui.Msg.Clear(); $ui.Urgent.IsChecked = $false }
@@ -2145,6 +2179,7 @@ $timer.Add_Tick({
         if ($script:RefreshAt -and $now -ge $script:RefreshAt) { $script:RefreshAt = $null; Update-PeopleList; Set-Status '' }
         if ($script:SW -and ($now - $script:LastListUpdate).TotalSeconds -ge 5) { $script:LastListUpdate = $now; Update-PeopleList }
         Receive-UpdateCheck
+        Update-Reach
         Update-Call
         if (($now - $script:LastAwayCheck).TotalSeconds -ge 5) { $script:LastAwayCheck = $now; Update-Away; Receive-NextPhoto }
         if (($now - $script:LastHistoryClean).TotalMinutes -ge 10) { $script:LastHistoryClean = $now; Remove-OldHistory }
