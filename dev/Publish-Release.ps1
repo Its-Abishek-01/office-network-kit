@@ -90,11 +90,8 @@ if ($DryRun) { Write-Host ""; Write-Host "Dry run: everything checks out and the
 # ---- 4. push main + tag (credentials from gh, for this one command only; global git settings are not changed)
 Step 'Pushing main and the tag'
 if (-not (git tag -l $tag | Where-Object { $_ })) { git tag $tag }
-$env:GIT_CONFIG_COUNT = '2'
-$env:GIT_CONFIG_KEY_0 = 'credential.helper'; $env:GIT_CONFIG_VALUE_0 = ''
-$env:GIT_CONFIG_KEY_1 = 'credential.helper'; $env:GIT_CONFIG_VALUE_1 = "!`"$gh`" auth git-credential"
-try { $null = Run-Native { git push origin main $tag } 'git push' }
-finally { Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0, Env:GIT_CONFIG_KEY_1, Env:GIT_CONFIG_VALUE_1 -ErrorAction SilentlyContinue }
+# 'gh' is found on PATH by git's shell; GH_CONFIG_DIR (set above) selects the login. The empty value first clears Windows' stored login.
+$null = Run-Native { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin main $tag } 'git push'
 Write-Host '  Pushed.'
 
 # ---- 5. publish (not a draft, marked Latest: the in-app update check reads /releases/latest)
