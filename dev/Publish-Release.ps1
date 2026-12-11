@@ -19,6 +19,7 @@ Set-Location $root
 function Step([string]$t) { Write-Host ""; Write-Host "== $t" -ForegroundColor Cyan }
 function Fail([string]$t) { throw $t }
 function Run-Native([scriptblock]$Cmd, [string]$What) {
+    $ErrorActionPreference = 'Continue'      # Windows PowerShell 5.1 turns a native command's stderr text into an error otherwise
     $out = & $Cmd 2>&1
     if ($LASTEXITCODE -ne 0) { Fail "$What failed:`n$($out -join "`n")" }
     $out
@@ -51,9 +52,12 @@ if (git tag -l $tag | Where-Object { $_ }) {
     $tagCommit = (git rev-list -n 1 $tag).Trim()
     if ($tagCommit -ne (git rev-parse HEAD).Trim()) { Fail "Tag $tag already exists on a different commit. Bump `$AppVersion first." }
 }
+$ErrorActionPreference = 'Continue'
 $null = & $gh release view $tag --repo $Repo 2>&1
-if ($LASTEXITCODE -eq 0) { Fail "Release $tag already exists on GitHub. Bump `$AppVersion (and CHANGELOG.md) for a new version." }
-$latest = (& $gh release view --repo $Repo --json tagName -q .tagName 2>$null)
+$exists = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+if ($exists) { Fail "Release $tag already exists on GitHub. Bump `$AppVersion (and CHANGELOG.md) for a new version." }
+$latest = (Run-Native { & $gh release view --repo $Repo --json tagName -q .tagName } 'latest release lookup') | Select-Object -First 1
 if ($latest -and ([version]$version -le [version]($latest -replace '^v', ''))) { Fail "v$version is not newer than the latest release ($latest) - office PCs would not offer it as an update." }
 Write-Host "  Releasing $tag from $((git rev-parse --short HEAD).Trim()) (latest on GitHub: $latest)"
 
