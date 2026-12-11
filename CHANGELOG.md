@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.4.2
+
+Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.
+
+### Fixed
+- **The Update button appears sooner.** The **Refresh** button now also checks GitHub for a newer version (it only looked for people before), and the automatic check runs every 6 hours instead of every 24.
+
+### Added
+- `dev\Publish-Release.ps1` builds, signs, pushes and publishes a release in one command.
+
 ## v1.4.1
 
 Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.
