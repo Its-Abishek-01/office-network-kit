@@ -178,7 +178,7 @@ Run **`tools\Check-Office.bat`** first: it shows the state of every PC.
 
 ## Publishing your own builds
 
-Releases are built and signed with `dev\Build-Release.ps1`; it reads the private key from `..\office-network-kit-signing\` (outside the repository) and refuses to build if it doesn't match the public key in `OfficeMessenger.ps1`.
+Releases are built and signed with `dev\Build-Release.ps1`; it reads the private key from `..\office-network-kit-signing\` (outside the repository) and refuses to build if it doesn't match the public key in `OfficeMessenger.ps1`. `dev\Publish-Release.ps1` runs the whole release in one command (build, sign, push, publish, verify the download).
 
 If you fork the project, create your own key with `dev\New-SigningKey.ps1` and paste its public key into `$UpdatePublicKey` in `messenger\OfficeMessenger.ps1`. **Never commit the private key**; `.gitignore` blocks `*PRIVATE*` files, but keep it outside the repository anyway, and keep a backup.
 
