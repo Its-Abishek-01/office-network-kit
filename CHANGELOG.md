@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.5.0
+
+Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.
+
+### Added
+- **Join office - no key files to copy.** A PC set up from the public download has its own, different office key, so it can't read anyone's messages and shows "No one online yet". Now:
+  - That PC notices other Office Messenger PCs on the network and says so ("Found 3 PCs running Office Messenger, but this PC isn't part of that office yet") with a **Join office** button.
+  - On a PC that is already in the office: tray icon > **Add a PC to this office** shows a 6-digit code (works once, expires after 2 minutes, cancelled after 3 wrong tries).
+  - On the new PC: **Join office**, type the code. The office key is sent encrypted over the network, installed (Windows asks for permission once), and the messenger restarts. The old key is kept as `messenger-key.txt.bak-<date>`.
+  - Tray menu: **Join another office...** is also there for switching offices.
+- The PC that is not in the office yet is answered right away when it looks for people, so the Join button appears within seconds.
+
 ## v1.4.3
 
 Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.

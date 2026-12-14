@@ -15,6 +15,9 @@ param(
     [string]$PcName,            # testing: pretend to be this PC
     [string]$Preview,           # testing: render the windows to PNG files in this folder and exit
     [string]$ApplyUpdate,       # updater (run by "Update now"): install the signed update in this folder
+    [string]$ApplyKey,          # "Join office" (run as administrator if needed): install the office key found in this folder
+    [string]$TestOffer,         # testing: act as if "Add a PC" was clicked, with this code
+    [string]$TestJoin,          # testing: once PCs of another office are seen, join it with this code
     [switch]$ForceAway,         # testing: always report Away
     [switch]$TestAudio          # testing: calls send a tone instead of the microphone and play nothing
 )
@@ -24,7 +27,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.4.3'
+$AppVersion    = '1.5.0'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
@@ -276,6 +279,115 @@ function Send-OfficeRequest([string]$Ip, [string]$Json, [int]$Timeout = 8000) {
     } catch { return @() } finally { $c.Close() }
 }
 
+# ---------------------------------------------------------------- joining an office
+# A PC with a different office key can't read anyone's messages. "Add a PC" (on a PC that is in the office) shows a
+# 6-digit code; "Join office" (on the new PC) types it, and the office key is sent over the network:
+#   new PC -> joinreq (its ECDH public key) ; office PC -> joinoffer (its public key)
+#   new PC -> joinproof (HMAC proving it knows the code) ; office PC -> joinkey (the office key, AES-encrypted + HMAC)
+# Both keys come from the ECDH secret AND the code (stretched with PBKDF2), so someone listening can't read the key,
+# and someone guessing the code gets 3 tries before the code stops working. The code is valid for 2 minutes, once.
+
+$script:JoinOffer = $null   # on the office PC: @{ Code; Until; Tries; Win }
+$script:JoinDone = $null    # on the office PC: who just joined
+$script:ForeignAnswered = @{}
+$script:Foreign = @{}       # PCs running Office Messenger with a DIFFERENT office key: pc -> Ip, Name, Seen
+
+function New-JoinEcdh {
+    $e = New-Object Security.Cryptography.ECDiffieHellmanCng(256)
+    $e.KeyDerivationFunction = [Security.Cryptography.ECDiffieHellmanKeyDerivationFunction]::Hash
+    $e.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+    $e
+}
+function Get-JoinSecret($Ecdh, [byte[]]$OtherPub) {
+    $o = [Security.Cryptography.ECDiffieHellmanCngPublicKey]::FromByteArray($OtherPub, [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+    $Ecdh.DeriveKeyMaterial($o)
+}
+function Get-JoinKeys([string]$Code, [byte[]]$Secret, [byte[]]$PubA, [byte[]]$PubB) {
+    $salt = [Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]($Secret + $PubA + $PubB))
+    $kc = (New-Object Security.Cryptography.Rfc2898DeriveBytes($Code, $salt, 60000)).GetBytes(32)
+    $f = { param([string]$Label) [Convert]::ToBase64String([Security.Cryptography.HMACSHA256]::new($kc).ComputeHash([Text.Encoding]::UTF8.GetBytes($Label))) }
+    @{ Proof = & $f 'client-proof'; Enc = [Convert]::FromBase64String((& $f 'enc')); Mac = [Convert]::FromBase64String((& $f 'mac')) }
+}
+function Get-JoinMac([byte[]]$MacKey, [string]$Iv, [string]$Enc) {
+    [Convert]::ToBase64String([Security.Cryptography.HMACSHA256]::new($MacKey).ComputeHash([Text.Encoding]::UTF8.GetBytes("$Iv|$Enc")))
+}
+function New-JoinCode {
+    $b = New-Object byte[] 4; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    '{0:000000}' -f ([BitConverter]::ToUInt32($b, 0) % 1000000)
+}
+
+# New PC: asks one office PC for the key. Returns @{ State = 'ok' (Key) | 'wrong' | 'closed' | 'none' }
+function Request-JoinKey([string]$Ip, [string]$Code) {
+    $c = if ($Bind -in 'Any', 'Loopback') { New-Object Net.Sockets.TcpClient }
+         else { New-Object Net.Sockets.TcpClient((New-Object Net.IPEndPoint([Net.IPAddress]::Parse($Bind), 0))) }
+    try {
+        if (-not $c.ConnectAsync($Ip, $Port).Wait(2500)) { return @{ State = 'none' } }
+        $st = $c.GetStream(); $st.ReadTimeout = 8000; $st.WriteTimeout = 4000
+        $w = New-Object IO.StreamWriter($st, (New-Object Text.UTF8Encoding($false))); $w.AutoFlush = $true
+        $r = New-Object IO.StreamReader($st, [Text.Encoding]::UTF8)
+        $e = New-JoinEcdh; $pubA = $e.PublicKey.ToByteArray()
+        $w.WriteLine((@{ type = 'joinreq'; pc = $MyPc; name = $MyName; pub = [Convert]::ToBase64String($pubA) } | ConvertTo-Json -Compress))
+        $o = ($r.ReadLine() | ConvertFrom-Json)
+        if (-not $o -or $o.type -ne 'joinoffer') { return @{ State = $(if ($o -and $o.type -eq 'joinno') { 'closed' } else { 'none' }) } }
+        $pubB = [Convert]::FromBase64String($o.pub)
+        $k = Get-JoinKeys $Code (Get-JoinSecret $e $pubB) $pubA $pubB
+        $w.WriteLine((@{ type = 'joinproof'; proof = $k.Proof } | ConvertTo-Json -Compress))
+        $a = ($r.ReadLine() | ConvertFrom-Json)
+        if (-not $a) { return @{ State = 'none' } }
+        if ($a.type -eq 'joinno') { return @{ State = $(if ($a.why -eq 'code') { 'wrong' } else { 'closed' }) } }
+        if ($a.type -ne 'joinkey' -or -not (Test-SameString (Get-JoinMac $k.Mac $a.iv $a.enc) $a.mac)) { return @{ State = 'none' } }
+        $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $k.Enc; $aes.IV = [Convert]::FromBase64String($a.iv)
+        $enc = [Convert]::FromBase64String($a.enc)
+        $key = [Text.Encoding]::UTF8.GetString($aes.CreateDecryptor().TransformFinalBlock($enc, 0, $enc.Length))
+        if ([Convert]::FromBase64String($key).Length -lt 32) { return @{ State = 'none' } }
+        @{ State = 'ok'; Key = $key }
+    } catch { @{ State = 'none' } } finally { $c.Close() }
+}
+
+# Office PC: answers a joinreq arriving on a TCP connection (only while "Add a PC" is showing its code)
+function Invoke-JoinOffer($Req, $Reader, $Writer) {
+    $o = $script:JoinOffer
+    if (-not $o -or (Get-Date) -gt $o.Until -or $o.Tries -ge 3) { $Writer.WriteLine('{"type":"joinno","why":"closed"}'); return }
+    $pubA = [Convert]::FromBase64String($Req.pub)
+    if ($pubA.Length -ne 72) { $Writer.WriteLine('NO'); return }
+    $e = New-JoinEcdh; $pubB = $e.PublicKey.ToByteArray()
+    $secret = Get-JoinSecret $e $pubA
+    $Writer.WriteLine((@{ type = 'joinoffer'; pub = [Convert]::ToBase64String($pubB) } | ConvertTo-Json -Compress))
+    $pr = ($Reader.ReadLine() | ConvertFrom-Json)
+    $k = Get-JoinKeys $o.Code $secret $pubA $pubB
+    if (-not $pr -or $pr.type -ne 'joinproof' -or -not $pr.proof -or -not (Test-SameString $k.Proof ([string]$pr.proof))) {
+        $o.Tries++
+        $Writer.WriteLine('{"type":"joinno","why":"code"}')
+        Write-History "Someone tried a wrong Add-a-PC code (from $($Req.pc))"
+        return
+    }
+    $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $k.Enc; $aes.GenerateIV()
+    $plain = [Text.Encoding]::UTF8.GetBytes([Convert]::ToBase64String($OfficeKey))
+    $enc = [Convert]::ToBase64String($aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length))
+    $iv = [Convert]::ToBase64String($aes.IV)
+    $Writer.WriteLine((@{ type = 'joinkey'; iv = $iv; enc = $enc; mac = (Get-JoinMac $k.Mac $iv $enc) } | ConvertTo-Json -Compress))
+    $script:JoinOffer = $null
+    $script:JoinDone = "$($Req.name) ($($Req.pc))"
+    Write-History "Added $($Req.name) ($($Req.pc)) to this office"
+}
+
+# PCs we hear (UDP hello) whose signature doesn't match our key: probably the same kind of messenger with another office key
+function Note-Foreign([string]$Json, [string]$Ip) {
+    try { $p = $Json | ConvertFrom-Json } catch { return }
+    if (-not $p -or $p.type -notin 'hello', 'hello?' -or -not $p.pc -or $p.pc -eq $MyPc -or -not $p.ts) { return }
+    if ([Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$p.ts) -gt 900) { return }   # wrong clock, not wrong key
+    $script:Foreign[[string]$p.pc] = @{ Ip = $Ip; Name = [string]$p.name; Seen = Get-Date }
+    # they are looking for PCs: answer, so they find us too (and can offer to join). At most once per 5 seconds per PC.
+    if ($p.type -eq 'hello?' -and (-not $script:ForeignAnswered[$Ip] -or ((Get-Date) - $script:ForeignAnswered[$Ip]).TotalSeconds -gt 5)) {
+        $script:ForeignAnswered[$Ip] = Get-Date
+        Send-Udp (New-Packet 'hello' (Get-CapsText)) @($Ip)
+    }
+}
+function Get-ForeignCount {
+    $now = Get-Date
+    @($script:Foreign.Keys | Where-Object { ($now - $script:Foreign[$_].Seen).TotalSeconds -le $OnlineSeconds }).Count
+}
+
 # ---------------------------------------------------------------- signed updates
 # A release ships OfficeMessenger.ps1 plus OfficeMessenger.ps1.sig: an RSA-SHA256 signature over the
 # exact file bytes, made with the publisher's private key. An update is installed only if the signature
@@ -334,6 +446,39 @@ if ($ApplyUpdate) {
     }
     if ($msg -like 'OK:*') { [void][System.Windows.MessageBox]::Show("Office Messenger was updated to v$($msg.Substring(3)).", $AppName, 'OK', 'Information') }
     else { [void][System.Windows.MessageBox]::Show("The update was not installed.`n`n$($msg.Substring(6))`n`nOffice Messenger keeps running the current version.", $AppName, 'OK', 'Warning') }
+    return
+}
+
+if ($ApplyKey) {
+    # Runs as administrator when needed (started by "Join office"): installs the office key and restarts the messenger.
+    $target = $PSCommandPath
+    $default = $ConfigDir -eq "$env:ProgramData\OfficeMessenger" -and $Bind -eq 'Any'
+    $msg = try {
+        $new = (Get-Content -LiteralPath (Join-Path $ApplyKey 'messenger-key.txt') -Raw).Trim()
+        if ([Convert]::FromBase64String($new).Length -lt 32) { throw 'The key is not valid.' }
+        $pattern = if ($default) { "*$target*" } else { "*$target*-ConfigDir `"$ConfigDir`"*" }
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like $pattern -and $_.CommandLine -notlike '*-ApplyKey*' -and $_.CommandLine -notlike '*-ApplyUpdate*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 700
+        if (Test-Path -LiteralPath $KeyFile) { Copy-Item -LiteralPath $KeyFile -Destination "$KeyFile.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force }
+        [IO.File]::WriteAllText($KeyFile, $new)
+        'OK'
+    } catch { "ERROR:$($_.Exception.Message)" }
+    try { Remove-Item -LiteralPath $ApplyKey -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+
+    $startup = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Office Messenger.lnk'
+    if ($default -and (Test-Path -LiteralPath $startup)) {
+        Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList "`"$startup`""
+    } else {
+        $a = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$target`""
+        if (-not $default) { $a += " -ConfigDir `"$ConfigDir`" -Port $Port -Bind $Bind$(if ($PcName) { " -PcName $PcName" })" }
+        Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden
+    }
+    if ($Bind -eq 'Any') {   # (test copies stay quiet)
+        if ($msg -eq 'OK') { [void][System.Windows.MessageBox]::Show("This PC has joined the office.`nOffice Messenger restarted - the other PCs will show up in a few seconds.", $AppName, 'OK', 'Information') }
+        else { [void][System.Windows.MessageBox]::Show("The office key was not installed.`n`n$($msg.Substring(6))`n`nOffice Messenger keeps running as before.", $AppName, 'OK', 'Warning') }
+    }
     return
 }
 
@@ -845,8 +990,10 @@ $SendXaml = @'
         </Border>
         <ListBox x:Name="People" Grid.Row="2" SelectionMode="Multiple" BorderThickness="0" Background="Transparent"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
-        <TextBlock x:Name="Empty" Grid.Row="2" TextAlignment="Center" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="13.5"
-                   HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20" LineHeight="21"/>
+        <StackPanel x:Name="EmptyBox" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20">
+          <TextBlock x:Name="Empty" TextAlignment="Center" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="13.5" LineHeight="21"/>
+          <Button x:Name="JoinBtn" Style="{StaticResource PrimaryChip}" Content="Join office" HorizontalAlignment="Center" Margin="0,14,0,0" MinWidth="130" Visibility="Collapsed"/>
+        </StackPanel>
       </Grid>
     </Border>
 
@@ -1006,7 +1153,11 @@ function Update-PeopleList {
     }
     $ui.OnlineCount.Text = "$($online.Count) online"
     $ui.Empty.Visibility = if ($shown.Count) { 'Collapsed' } else { 'Visible' }
-    $ui.Empty.Text = if ($online.Count) { 'No one matches your search.' } else { "No one online yet.`nOffice Messenger needs to be running on the other PCs." }
+    $foreignN = Get-ForeignCount
+    $ui.Empty.Text = if ($online.Count) { 'No one matches your search.' }
+                     elseif ($foreignN) { "Found $foreignN PC$(if ($foreignN -ne 1) { 's' }) running Office Messenger, but this PC isn't part of that office yet.`n`nOn a PC that is, right-click the Office Messenger tray icon and choose 'Add a PC to this office'. Then click Join office here and type the code." }
+                     else { "No one online yet.`nOffice Messenger needs to be running on the other PCs." }
+    $ui.JoinBtn.Visibility = if (-not $online.Count -and $foreignN) { 'Visible' } else { 'Collapsed' }
     Update-SendButton
 }
 
@@ -1015,6 +1166,129 @@ function Find-People {
     Send-HelloQuery $true
     $script:RefreshAt = (Get-Date).AddMilliseconds(1500)
     Set-Status 'Looking for people online...'
+}
+
+$AddPcXaml = @'
+<Window {{NS}} Title="Add a PC - Office Messenger" Width="400" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen" Background="#FFFFFF" FontFamily="Segoe UI" Topmost="True" UseLayoutRounding="True">
+  <Window.Resources>{{STYLES}}</Window.Resources>
+  <StackPanel Margin="26,24,26,14">
+    <TextBlock Text="Add a PC to this office" FontSize="19" FontWeight="SemiBold" Foreground="#0F172A"/>
+    <TextBlock Text="On the new PC, open Office Messenger, click Join office and type this code:" FontSize="13" Foreground="#64748B" Margin="0,6,0,18" TextWrapping="Wrap"/>
+    <Border CornerRadius="12" Background="#EFF6FF" Padding="0,16">
+      <TextBlock x:Name="CodeText" FontSize="40" FontWeight="Bold" Foreground="#1D4ED8" HorizontalAlignment="Center" FontFamily="Consolas"/>
+    </Border>
+    <TextBlock x:Name="Info" FontSize="12.5" Foreground="#94A3B8" Margin="0,12,0,0" TextWrapping="Wrap"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+      <Button x:Name="CloseBtn" Style="{StaticResource PrimaryChip}" Content="Close" IsCancel="True" IsDefault="True" MinWidth="90" Margin="0,0,0,10"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
+$JoinXaml = @'
+<Window {{NS}} Title="Join office - Office Messenger" Width="400" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen" Background="#FFFFFF" FontFamily="Segoe UI" Topmost="True" UseLayoutRounding="True">
+  <Window.Resources>{{STYLES}}</Window.Resources>
+  <StackPanel Margin="26,24,26,14">
+    <TextBlock Text="Join your office" FontSize="19" FontWeight="SemiBold" Foreground="#0F172A"/>
+    <TextBlock Text="On a PC that is already connected, right-click the Office Messenger tray icon and choose 'Add a PC to this office'. Type the 6-digit code it shows:" FontSize="13" Foreground="#64748B" Margin="0,6,0,16" TextWrapping="Wrap"/>
+    <Border CornerRadius="10" BorderBrush="#CBD5E1" BorderThickness="1" Background="#F8FAFC" Padding="12,0">
+      <TextBox x:Name="CodeBox" BorderThickness="0" Background="Transparent" FontSize="26" FontFamily="Consolas" Padding="0,8" MaxLength="7" HorizontalContentAlignment="Center"/>
+    </Border>
+    <TextBlock x:Name="JoinStatus" TextWrapping="Wrap" FontSize="13" Margin="2,10,0,0" Visibility="Collapsed"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+      <Button x:Name="CancelBtn" Style="{StaticResource Chip}" Content="Cancel" IsCancel="True" MinWidth="90"/>
+      <Button x:Name="JoinGo" Style="{StaticResource PrimaryChip}" Content="Join" IsDefault="True" MinWidth="90" Margin="0,0,0,10"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
+# "Add a PC to this office": shows a code that lets one new PC take over this office's key (2 minutes, once)
+function Show-AddPcDialog([string]$Code) {
+    if ($script:JoinOffer -and $script:JoinOffer.Win) { $script:JoinOffer.Win.Activate() | Out-Null; return }
+    Update-Theme
+    $win = New-Xaml $AddPcXaml
+    Set-TitleBarTheme $win
+    $ui = Get-Names $win 'CodeText', 'Info', 'CloseBtn'
+    $win.Icon = $WinIcon
+    if (-not $Code) { $Code = New-JoinCode }
+    $ui.CodeText.Text = $Code.Substring(0, 3) + ' ' + $Code.Substring(3)
+    $ui.Info.Text = 'The code works once and expires in 2 minutes. Only someone who can see this screen can use it.'
+    $script:JoinOffer = @{ Code = $Code; Until = (Get-Date).AddMinutes(2); Tries = 0; Win = $win; Ui = $ui }
+    $win.Add_Closed({ $script:JoinOffer = $null })
+    $win.Show()
+    $win.Activate() | Out-Null
+}
+
+# called from the main timer: closes the code window when it expired, failed, or was used
+function Update-JoinOffer {
+    if ($script:JoinDone) {
+        $who = $script:JoinDone; $script:JoinDone = $null
+        $o = $script:JoinOffer
+        if ($o -and $o.Win) { $o.Win.Close() }
+        $script:Tray.ShowBalloonTip(8000, $AppName, "$who has joined the office.", 'Info')
+        return
+    }
+    $o = $script:JoinOffer
+    if (-not $o) { return }
+    if ((Get-Date) -gt $o.Until) { if ($o.Win) { $o.Win.Close() }; $script:JoinOffer = $null }
+    elseif ($o.Tries -ge 3 -and $o.Win) {
+        $o.Ui.CodeText.Text = '- - -'; $o.Ui.Info.Text = 'Someone typed the wrong code 3 times, so this code was cancelled. Close this window and try again.'
+        $script:JoinOffer = $null
+    }
+}
+
+# "Join office": types the code, gets the office key from a PC of that office, installs it and restarts
+function Install-OfficeKey([string]$Key) {
+    $dir = Join-Path $env:TEMP ("OfficeMessengerKey-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dir 'messenger-key.txt'), $Key)
+    $a = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -ApplyKey `"$dir`""
+    if ($ConfigDir -ne "$env:ProgramData\OfficeMessenger" -or $Bind -ne 'Any') { $a += " -ConfigDir `"$ConfigDir`" -Port $Port -Bind $Bind$(if ($PcName) { " -PcName $PcName" })" }
+    $canWrite = try { $fs = [IO.File]::Open($KeyFile, 'Open', 'ReadWrite', 'ReadWrite'); $fs.Close(); $true } catch { $false }
+    try {
+        if ($canWrite) { Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden }
+        else { Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -Verb RunAs -WindowStyle Hidden }
+        $true
+    } catch { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue; $false }
+}
+
+function Show-JoinDialog {
+    if ($script:JoinOpen) { return }
+    Update-Theme
+    $win = New-Xaml $JoinXaml
+    Set-TitleBarTheme $win
+    $ui = Get-Names $win 'CodeBox', 'JoinStatus', 'JoinGo'
+    $win.Icon = $WinIcon
+    $win.Tag = $ui
+    $script:JoinOpen = $true
+    $win.Add_Closed({ $script:JoinOpen = $false })
+    $ui.JoinGo.Add_Click({
+        $w = [System.Windows.Window]::GetWindow($this); $ui = $w.Tag
+        $code = ($ui.CodeBox.Text -replace '\s', '')
+        $say = { param($t, $c) $ui.JoinStatus.Text = $t; $ui.JoinStatus.Foreground = New-Brush $c; $ui.JoinStatus.Visibility = 'Visible' }
+        if ($code -notmatch '^[0-9]{6}$') { & $say 'Type the 6 digits shown on the other PC.' '#B45309'; return }
+        $ui.JoinGo.IsEnabled = $false; & $say 'Joining...' '#64748B'; Update-Ui
+        $targets = @($script:Foreign.Values | Where-Object { ((Get-Date) - $_.Seen).TotalMinutes -le 10 } | ForEach-Object { $_.Ip } | Select-Object -Unique)
+        $res = @{ State = 'none' }
+        foreach ($ip in $targets) {
+            $res = Request-JoinKey $ip $code
+            if ($res.State -in 'ok', 'wrong') { break }
+        }
+        switch ($res.State) {
+            'ok' {
+                if (Install-OfficeKey $res.Key) { & $say 'Joined. Office Messenger is restarting...' '#15803D'; Write-History 'Joined an office (new office key installed)' }
+                else { & $say 'Windows permission was not given, so nothing was changed. Try again and click Yes.' '#B45309'; $ui.JoinGo.IsEnabled = $true }
+            }
+            'wrong' { & $say 'That code is not right. Check the 6 digits on the other PC.' '#B91C1C'; $ui.JoinGo.IsEnabled = $true }
+            'closed' { & $say 'The other PC is not showing a code right now. Choose Add a PC to this office there first.' '#B45309'; $ui.JoinGo.IsEnabled = $true }
+            default { & $say $(if ($targets.Count) { 'Could not reach the other PC. Try again.' } else { 'No PCs of another office found yet. Wait a few seconds and try again.' }) '#B45309'; $ui.JoinGo.IsEnabled = $true }
+        }
+    })
+    $win.Show(); $win.Activate() | Out-Null
+    $ui.CodeBox.Focus() | Out-Null
 }
 
 function Invoke-Send {
@@ -1063,7 +1337,7 @@ function New-SendWindow {
     $win = New-Xaml $SendXaml
     Set-TitleBarTheme $win
     $ui = Get-Names $win 'MeBox', 'MeAv', 'MeInitials', 'MeName', 'ThemeBtn', 'ThemeIcon', 'UpdateBtn', 'RefreshBtn', 'OnlineCount', 'SelectAll', 'Search', 'SearchHint',
-                         'People', 'Empty', 'QuickPanel', 'Msg', 'MsgHint', 'Urgent', 'SendBtn', 'SendText', 'Status'
+                         'People', 'Empty', 'JoinBtn', 'QuickPanel', 'Msg', 'MsgHint', 'Urgent', 'SendBtn', 'SendText', 'Status'
     $ui.Selected = New-Object 'System.Collections.Generic.HashSet[string]'
     $ui.Rebuilding = $false
     $ui.LastSig = $null
@@ -1100,6 +1374,7 @@ function New-SendWindow {
         if ($_.Key -eq 'Return' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) { $_.Handled = $true; Invoke-Send }
     })
     $ui.SendBtn.Add_Click({ Invoke-Send })
+    $ui.JoinBtn.Add_Click({ Show-JoinDialog })
     $ui.RefreshBtn.Add_Click({ Find-People; Start-UpdateCheck })   # also ask GitHub for a newer version
     $win.Add_Closed({ $script:SW = $null })
     $script:SW = $ui
@@ -1950,8 +2225,10 @@ function Invoke-Poll {
     while ($Udp.Available -gt 0) {
         $ep = New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0)
         try { $bytes = $Udp.Receive([ref]$ep) } catch { break }
-        $p = Read-Packet ([Text.Encoding]::UTF8.GetString($bytes))
-        if (-not $p -or $p.pc -eq $MyPc) { continue }
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        $p = Read-Packet $text
+        if (-not $p) { Note-Foreign $text $ep.Address.ToString(); continue }
+        if ($p.pc -eq $MyPc) { continue }
         $ip = $ep.Address.ToString()
         if ($p.type -eq 'bye') { $Peers.Remove($p.pc); continue }
         Set-Peer $p $ip
@@ -1965,7 +2242,10 @@ function Invoke-Poll {
             $s = $client.GetStream(); $s.ReadTimeout = 3000; $s.WriteTimeout = 3000
             $r = New-Object IO.StreamReader($s, [Text.Encoding]::UTF8)
             $w = New-Object IO.StreamWriter($s, (New-Object Text.UTF8Encoding($false))); $w.AutoFlush = $true
-            $p = Read-Packet ($r.ReadLine())
+            $line = $r.ReadLine()
+            $jr = try { $line | ConvertFrom-Json } catch { $null }
+            if ($jr -and $jr.type -eq 'joinreq') { Invoke-JoinOffer $jr $r $w; continue }
+            $p = Read-Packet $line
             if (-not $p) { $w.WriteLine('NO'); continue }
             if ($p.v -eq 2 -and $p.to -ne $MyPc) { $w.WriteLine('WRONG'); continue }   # meant for another PC
             if ($p.type -in 'call', 'callgo', 'callno', 'callend') { $keepOpen = @(Receive-CallPacket $p $ip $w $client)[-1] -eq $true; continue }
@@ -2180,6 +2460,8 @@ $miSend.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.Fo
     else { [void][System.Windows.MessageBox]::Show('No messages yet.', $AppName) }
 })
 [void]$menu.Items.Add('My profile (name and photo)', $null, { Show-ProfileDialog })
+[void]$menu.Items.Add('Add a PC to this office...', $null, { Show-AddPcDialog })
+[void]$menu.Items.Add('Join another office...', $null, { Show-JoinDialog })
 $script:MiDark = $menu.Items.Add('Dark mode', $null, { Switch-Theme })
 $menu.Add_Opening({ Update-Theme; $script:MiDark.Checked = $script:Dark })
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -2211,6 +2493,7 @@ $timer.Add_Tick({
         Receive-UpdateCheck
         Update-Reach
         Update-Call
+        Update-JoinOffer
         if (($now - $script:LastAwayCheck).TotalSeconds -ge 5) { $script:LastAwayCheck = $now; Update-Away; Receive-NextPhoto }
         if (($now - $script:LastHistoryClean).TotalMinutes -ge 10) { $script:LastHistoryClean = $now; Remove-OldHistory }
         if ($now -ge $script:NextUpdateCheck) { $script:NextUpdateCheck = $now.AddHours(6); Start-UpdateCheck }
@@ -2225,6 +2508,21 @@ $timer.Add_Tick({
 })
 
 Remove-OldHistory   # also catches up after the PC was off
+if ($TestOffer) { $script:JoinOffer = @{ Code = $TestOffer; Until = (Get-Date).AddMinutes(10); Tries = 0; Win = $null; Ui = $null } }
+if ($TestJoin) {
+    $script:TestJoinAt = (Get-Date).AddSeconds(4)
+    $script:TestJoinTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:TestJoinTimer.Interval = [TimeSpan]::FromSeconds(2)
+    $script:TestJoinTimer.Add_Tick({
+        if ((Get-Date) -lt $script:TestJoinAt -or -not (Get-ForeignCount)) { return }
+        $script:TestJoinTimer.Stop()
+        $res = @{ State = 'none' }
+        foreach ($ip in @($script:Foreign.Values | ForEach-Object { $_.Ip } | Select-Object -Unique)) { $res = Request-JoinKey $ip $TestJoin; if ($res.State -in 'ok', 'wrong') { break } }
+        Write-History "TestJoin: $($res.State)"
+        if ($res.State -eq 'ok') { [void](Install-OfficeKey $res.Key) }
+    })
+    $script:TestJoinTimer.Start()
+}
 Update-Broadcasts
 Send-HelloQuery $true   # announce ourselves and ask who is online
 $timer.Start()

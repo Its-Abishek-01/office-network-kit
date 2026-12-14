@@ -61,6 +61,7 @@ Uses only what is built into Windows: Windows PowerShell 5.1 and WPF.
    1. **Network sharing**
    2. **Office Messenger**
 4. The **first** PC creates a new **office key** (`messenger\messenger-key.txt`) in the kit. **Use the same kit for every other PC**, because PCs with different keys can't message each other.
+   **Set up from the public download by mistake (no key in it)?** From v1.5.0 the PC says *"Found N PCs running Office Messenger, but this PC isn't part of that office yet"*. On a PC that already works, right-click the tray icon > **Add a PC to this office** (shows a 6-digit code). On the new PC click **Join office** and type the code. No key file to copy.
 5. If you renamed a PC, restart it when convenient.
 
 To send a message, click the blue chat icon near the clock (or the *Office Messenger* shortcut on the Desktop), tick people, type and press **Send**.
@@ -171,7 +172,7 @@ Run **`tools\Check-Office.bat`** first: it shows the state of every PC.
 | A PC isn't in the Send list | Is Office Messenger running there (blue icon near the clock)? Is it on the same network? Click **Refresh**. |
 | *"NOT delivered"* | That PC is off, asleep, or nobody is signed in |
 | *"address changed, refreshing"* | PCs got new IP addresses (router restart). Wait a moment and send again. |
-| Two PCs can't message each other | They were set up with **different office keys** (Check-Office shows *DIFFERENT KEY*). Copy the same `messenger-key.txt` to both kits and re-run the setup. |
+| Two PCs can't message each other | They were set up with **different office keys** (Check-Office shows *DIFFERENT KEY*). From v1.5.0: on the PC that should join, click **Join office** and type the code from **Add a PC to this office** on a working PC. Older versions: copy the same `messenger-key.txt` to both kits and re-run the setup. |
 | *"The update is not signed by the publisher"* | The downloaded file failed the signature check and was **not** installed. Use `Update-Messenger.bat` from an official release instead. |
 | *Update* says it couldn't download | No office PC with the newer version is on, and GitHub isn't reachable. Try later, or use `Update-Messenger.bat`. |
 | Error about port 51515 | Another program uses that port. Change `$Port` in `Setup-This-PC.bat`, `Update-Messenger.bat`, `OfficeMessenger.ps1` and `Check-Office.bat`. |
