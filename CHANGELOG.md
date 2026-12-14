@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.3
+
+Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.
+
+### Fixed
+- **A PC that saw nobody online** (for example a laptop on Wi-Fi while the other PCs are on cable). Some routers drop broadcast messages between Wi-Fi and cable, so PCs never found each other. The messenger now also asks every address on its own network directly: when it starts, when you press **Refresh**, whenever nobody is online, and every 5 minutes.
+
 ## v1.4.2
 
 Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.

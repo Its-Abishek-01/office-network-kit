@@ -24,7 +24,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.4.2'
+$AppVersion    = '1.4.3'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
@@ -1012,8 +1012,8 @@ function Update-PeopleList {
 
 function Find-People {
     Update-Broadcasts
-    Send-Udp (New-Packet 'hello?' (Get-CapsText)) $script:Broadcasts
-    $script:RefreshAt = (Get-Date).AddMilliseconds(900)
+    Send-HelloQuery $true
+    $script:RefreshAt = (Get-Date).AddMilliseconds(1500)
     Set-Status 'Looking for people online...'
 }
 
@@ -1898,6 +1898,36 @@ function Update-Broadcasts {
     $script:Broadcasts = @($list | Select-Object -Unique)
 }
 
+# Some routers drop broadcasts between Wi-Fi and cable, so a PC could see nobody. As a fallback we also
+# send the same hello straight to every address of our own network (normal one-to-one packets always pass).
+$script:LastSweep = [DateTime]::MinValue
+function Get-SweepTargets {
+    if ($Bind -ne 'Any') { return @() }
+    $mine = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+    $out = foreach ($a in (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        if ($a.IPAddress -like '127.*' -or $a.IPAddress -like '169.254.*' -or $a.PrefixLength -ge 32) { continue }
+        $b = [Net.IPAddress]::Parse($a.IPAddress).GetAddressBytes()
+        $len = [Math]::Max(24, [Math]::Min(30, $a.PrefixLength))   # big networks: only our own /24
+        $addr = [long]$b[0] * 16777216 + [long]$b[1] * 65536 + [long]$b[2] * 256 + [long]$b[3]
+        $size = [long][Math]::Pow(2, 32 - $len)
+        $net = $addr - ($addr % $size); $last = $net + $size - 1
+        for ($n = $net + 1; $n -lt $last; $n++) {
+            $ip = '{0}.{1}.{2}.{3}' -f [Math]::Floor($n / 16777216), ([Math]::Floor($n / 65536) % 256), ([Math]::Floor($n / 256) % 256), ($n % 256)
+            if ($mine -notcontains $ip) { $ip }
+        }
+    }
+    @($out | Select-Object -Unique)
+}
+
+# Ask who is online: broadcast, plus the one-to-one sweep (only when asked to, or nobody is known yet)
+function Send-HelloQuery([bool]$Sweep) {
+    Send-Udp (New-Packet 'hello?' (Get-CapsText)) $script:Broadcasts
+    if ($Sweep) {
+        $script:LastSweep = Get-Date
+        Send-Udp (New-Packet 'hello?' (Get-CapsText)) (Get-SweepTargets)
+    }
+}
+
 function Send-Udp([string]$Json, [string[]]$To) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
     foreach ($t in $To) { try { [void]$Udp.Send($bytes, $bytes.Length, $t, $Port) } catch {} }
@@ -2188,13 +2218,15 @@ $timer.Add_Tick({
             $script:LastHello = $now
             if (-not $script:Broadcasts.Count -or ($now - $script:BroadcastsAt).TotalMinutes -ge 5) { Update-Broadcasts }
             Send-Udp (New-Packet 'hello' (Get-CapsText)) $script:Broadcasts
+            # nobody found (broadcasts may be blocked), or every 5 minutes: also ask each address directly
+            if (-not $Peers.Count -or ($now - $script:LastSweep).TotalMinutes -ge 5) { Send-HelloQuery $true }
         }
     } catch { Write-History "Error: $($_.Exception.Message)" }
 })
 
 Remove-OldHistory   # also catches up after the PC was off
 Update-Broadcasts
-Send-Udp (New-Packet 'hello?' (Get-CapsText)) $script:Broadcasts   # announce ourselves and ask who is online
+Send-HelloQuery $true   # announce ourselves and ask who is online
 $timer.Start()
 if ($Show) { Show-SendWindow }
 
