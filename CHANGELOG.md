@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.5.1
+
+Compatible with v1.0 - v1.5: PCs can be updated one at a time and keep messaging each other. The messenger itself works the same as v1.5.0.
+
+### Added
+- **`tools\Diagnose-This-PC.bat` - find out why the messenger doesn't work on a PC.** Double-click it on that PC (no admin rights needed). It checks the installed files, office key, shortcuts, network, firewall and antivirus, then starts the messenger and shows the real reason if it can't, including error messages that are normally hidden. If only the shortcuts are blocked, it starts the messenger directly so the PC can be used until it is restarted.
+- It recognises **shortcuts that an antivirus deleted or emptied**. Setup and update then stop with *"Unable to save shortcut"*, and the Desktop icon says *"This file does not have an app associated with it"*.
+- The result is saved in the kit's `reports` folder, so it can be read on another PC. It contains only a fingerprint of the office key, never the key.
+
 ## v1.5.0
 
 Compatible with v1.0 - v1.4: PCs can be updated one at a time and keep messaging each other.

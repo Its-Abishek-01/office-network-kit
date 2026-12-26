@@ -6,6 +6,9 @@ messenger-key.txt
 office-pcs.csv
 *.csv
 
+# Reports from tools\Diagnose-This-PC.bat (PC names, addresses)
+reports/
+
 # Messenger runtime files
 config.json
 history.txt

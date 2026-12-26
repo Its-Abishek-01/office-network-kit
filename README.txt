@@ -27,6 +27,10 @@ CHECK THE WHOLE OFFICE
   Double-click  tools\Check-Office.bat  (no admin needed, changes nothing).
   It lists every PC: messenger running + version, file sharing on/off.
 
+IF THE MESSENGER DOES NOT WORK ON ONE PC
+  Double-click  tools\Diagnose-This-PC.bat  on that PC (no admin needed).
+  It shows the real reason and saves a report in the kit's reports folder.
+
 UPDATING TO A NEW VERSION
   From v1.3.0 on: click Update in Office Messenger (or right-click the tray
   icon -> Update now) and click Yes. That's all.
@@ -75,5 +79,7 @@ REMOVING
 
 IF SOMETHING IS BLOCKED
   - "Windows protected your PC": click More info -> Run anyway.
-  - Antivirus warning: allow C:\ProgramData\OfficeMessenger in that antivirus.
+  - Antivirus warning, "Unable to save shortcut", or a Desktop icon that does not
+    open: allow C:\ProgramData\OfficeMessenger in the antivirus, then run
+    Setup-This-PC.bat again.
   - Messenger shows "NOT delivered": that PC is off, asleep, or no one is signed in.

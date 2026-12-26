@@ -37,6 +37,10 @@ A manager sends *"Please come to my desk"*. The message pops up on top of everyt
 - Spots PCs set up with a different office key, PCs where the messenger isn't running, and set-up PCs that are switched off
 - Read-only, no admin rights needed, no pop-ups on anyone's screen
 
+**Find out what is wrong on one PC** (`tools\Diagnose-This-PC.bat`)
+- Run it on the PC where the messenger doesn't work: it checks files, office key, shortcuts, network, firewall and antivirus, then starts the messenger and shows the real error
+- Saves a report in the kit's `reports` folder (never contains the office key); no admin rights needed, changes no settings
+
 | Send window | My profile | Urgent message | Reply |
 |---|---|---|---|
 | <img src="docs/screenshots/send-window.png" width="260"> | <img src="docs/screenshots/profile.png" width="240"> | <img src="docs/screenshots/popup-urgent.png" width="260"> | <img src="docs/screenshots/popup-reply.png" width="260"> |
@@ -161,14 +165,15 @@ Please read this before using it in your office.
 
 ## Troubleshooting
 
-Run **`tools\Check-Office.bat`** first: it shows the state of every PC.
+Run **`tools\Check-Office.bat`** first: it shows the state of every PC. If one PC is the problem, run **`tools\Diagnose-This-PC.bat`** on that PC.
 
 | Problem | Fix |
 |---|---|
 | *"Windows protected your PC"* | Click **More info → Run anyway** |
 | *"'powershell' is not recognized"* | Use v1.1 or later of the kit (calls PowerShell by its full path) |
 | A console window stays open and closing it stops the messenger | Re-run the setup with v1.1 or later (starts the messenger with no window) |
-| *"Unable to save shortcut"* during setup | Use the latest kit and re-run `Setup-This-PC.bat`. It creates missing shortcut folders and uses Windows' configured locations. If the error remains, check write permissions on the folder named in the error. |
+| *"Unable to save shortcut"* during setup | Use the latest kit and re-run `Setup-This-PC.bat`. It creates missing shortcut folders and uses Windows' configured locations. If the error remains, an antivirus is probably blocking the shortcuts: allow `C:\ProgramData\OfficeMessenger` in it and run the setup again. |
+| *"This file does not have an app associated with it"* when opening Office Messenger | The shortcut is empty, usually because an antivirus blocked it. Allow `C:\ProgramData\OfficeMessenger` in the antivirus and run `Setup-This-PC.bat` again. |
 | A PC isn't in the Send list | Is Office Messenger running there (blue icon near the clock)? Is it on the same network? Click **Refresh**. |
 | *"NOT delivered"* | That PC is off, asleep, or nobody is signed in |
 | *"address changed, refreshing"* | PCs got new IP addresses (router restart). Wait a moment and send again. |
