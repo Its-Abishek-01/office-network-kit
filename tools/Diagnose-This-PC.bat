@@ -167,7 +167,7 @@ Try-Say {
 
 Head 'Does it start?'
 $badLinks = @($Links.Keys | Where-Object { (Get-LinkState $Links[$_]) -ne 'ok' })
-$avHelp = 'Usually an antivirus blocks them: allow C:\ProgramData\OfficeMessenger in it, then run Setup-This-PC.bat again.'
+$avHelp = 'Usually an antivirus blocks them: allow C:\ProgramData\OfficeMessenger in it, then run tools\Repair-This-PC.bat.'
 if (-not (Test-Path -LiteralPath $App)) {
     Say 'RESULT: Office Messenger is not installed on this PC. Run Setup-This-PC.bat.' 'Red'
 } elseif ($l = Get-Listener) {
