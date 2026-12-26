@@ -27,7 +27,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.5.1'
+$AppVersion    = '1.5.2'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'

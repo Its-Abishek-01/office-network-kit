@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.5.2
+
+Compatible with v1.0 - v1.5: PCs can be updated one at a time and keep messaging each other. The messenger itself works the same as v1.5.0.
 
 ### Added
 - **`tools\Repair-This-PC.bat` - one-click repair when the messenger doesn't open any more.** It puts back missing, empty or wrong shortcuts (Startup, Desktop, Start menu) and the firewall rules, then starts the messenger. Windows asks for permission only if something has to be repaired; name, photo and office key are kept.
