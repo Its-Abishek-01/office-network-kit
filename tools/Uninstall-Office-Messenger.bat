@@ -24,5 +24,8 @@ foreach ($folder in 'CommonStartup', 'CommonPrograms', 'CommonDesktopDirectory')
     Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath($folder)) 'Office Messenger.lnk') -Force -ErrorAction SilentlyContinue
 }
 Get-NetFirewallRule -DisplayName 'Office Messenger*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+foreach ($proto in 'tcp', 'udp') {     # give the reserved port back
+    & "$env:SystemRoot\System32\netsh.exe" int ipv4 delete excludedportrange protocol=$proto startport=51515 numberofports=1 | Out-Null
+}
 Remove-Item -LiteralPath "$env:ProgramData\OfficeMessenger" -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "  [OK]   Office Messenger removed (message history in each user's AppData is kept)" -ForegroundColor Green

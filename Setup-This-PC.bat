@@ -32,6 +32,28 @@ $Kit  = $env:KIT_DIR.TrimEnd('\')
 $Port = 51515
 $PS   = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 
+# The port is in the range Windows hands out to any program that goes online, and then the messenger can't start.
+# Reserving it keeps other programs off it; the messenger can still open it. Only works while nothing is using the port.
+$Netsh = "$env:SystemRoot\System32\netsh.exe"
+function Test-PortReserved {
+    foreach ($proto in 'tcp', 'udp') {
+        $hit = & $Netsh int ipv4 show excludedportrange protocol=$proto |
+               Where-Object { $_ -match '^\s*(\d+)\s+(\d+)\s+\*' -and [int]$Matches[1] -le $Port -and [int]$Matches[2] -ge $Port }
+        if (-not $hit) { return $false }
+    }
+    $true
+}
+function Set-PortReserved {
+    foreach ($try in 1..5) {
+        if (Test-PortReserved) { return $true }
+        if ($try -gt 1) { Start-Sleep -Seconds 1 }
+        foreach ($proto in 'tcp', 'udp') {
+            & $Netsh int ipv4 add excludedportrange protocol=$proto startport=$Port numberofports=1 store=persistent | Out-Null
+        }
+    }
+    Test-PortReserved
+}
+
 Write-Host ""
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host "   Office Network Kit  -  set up this PC"            -ForegroundColor Cyan
@@ -179,6 +201,8 @@ if (Ask-YesNo 'Install Office Messenger on this PC?') {
                     -ErrorAction Stop | Out-Null
             }
             Ok "Firewall allows the messenger on the office network only (port $Port)"
+            if (Set-PortReserved) { Ok "Port $Port reserved, so no other program can take it" }
+            else { Warn "Port $Port could not be reserved: a program is using it. Restart this PC, then run tools\Repair-This-PC.bat." }
 
             # Launch through conhost --headless so no console window ever appears. Starting
             # powershell.exe directly is not enough: when Windows Terminal is the default terminal,

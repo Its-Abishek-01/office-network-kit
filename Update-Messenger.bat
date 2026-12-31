@@ -26,6 +26,29 @@ $Src  = Join-Path $Kit 'messenger'
 $Dst  = "$env:ProgramData\OfficeMessenger"
 $Port = 51515
 $PS   = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$Stay = 5       # seconds this window stays open at the end
+
+# The port is in the range Windows hands out to any program that goes online, and then the messenger can't start.
+# Reserving it keeps other programs off it; the messenger can still open it. Only works while nothing is using the port.
+$Netsh = "$env:SystemRoot\System32\netsh.exe"
+function Test-PortReserved {
+    foreach ($proto in 'tcp', 'udp') {
+        $hit = & $Netsh int ipv4 show excludedportrange protocol=$proto |
+               Where-Object { $_ -match '^\s*(\d+)\s+(\d+)\s+\*' -and [int]$Matches[1] -le $Port -and [int]$Matches[2] -ge $Port }
+        if (-not $hit) { return $false }
+    }
+    $true
+}
+function Set-PortReserved {
+    foreach ($try in 1..5) {
+        if (Test-PortReserved) { return $true }
+        if ($try -gt 1) { Start-Sleep -Seconds 1 }
+        foreach ($proto in 'tcp', 'udp') {
+            & $Netsh int ipv4 add excludedportrange protocol=$proto startport=$Port numberofports=1 store=persistent | Out-Null
+        }
+    }
+    Test-PortReserved
+}
 
 Write-Host ""
 Write-Host "=== Update Office Messenger ===" -ForegroundColor Cyan
@@ -68,6 +91,14 @@ try {
         Ok "Firewall rules restored"
     }
 
+    # the messenger is stopped here, so its port is free unless another program has it
+    if (Set-PortReserved) { Ok "Port $Port reserved, so no other program can take it" }
+    else {
+        Write-Host "  [!!]   Port $Port could not be reserved: a program is using it." -ForegroundColor Yellow
+        Write-Host "         Restart this PC, then run tools\Repair-This-PC.bat." -ForegroundColor Yellow
+        $Stay = 30
+    }
+
     # shortcuts: start with no console window (also fixes PCs set up with v1.0)
     $conhost  = "$env:SystemRoot\System32\conhost.exe"
     $psArgs   = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Dst\OfficeMessenger.ps1`""
@@ -97,6 +128,6 @@ try {
 }
 
 Write-Host ""
-Write-Host "  Done: Office Messenger v$to. This window closes in 5 seconds." -ForegroundColor Cyan
-Start-Sleep -Seconds 5
+Write-Host "  Done: Office Messenger v$to. This window closes in $Stay seconds." -ForegroundColor Cyan
+Start-Sleep -Seconds $Stay
 exit 0

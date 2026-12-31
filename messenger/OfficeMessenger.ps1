@@ -27,7 +27,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode('CatchException')   # must come before any window/control is created
 
 $AppName       = 'Office Messenger'
-$AppVersion    = '1.5.2'
+$AppVersion    = '1.5.3'
 # Updates are only installed if signed with the publisher's private key (kept off-line by the publisher).
 # Forks: create your own key with dev\New-SigningKey.ps1 and paste its public key here.
 $UpdatePublicKey = '<RSAKeyValue><Modulus>p/TNM8XvlgbB0WK6avoDf/PaD6loxzbQ3CE6lS52BNcsFZ3CDheClhC+GsTIVNvBfaw5hedhb70ilda1Ax6QxaqrPgD2S7WL3mcuKcWz+8mYPl16FIdfbEEajszEcKegiZF08ey7JHM58DoOOVu2+8yqcmQXgK/FPXiomBdGIyybuhqIE2f2F4FATDAK8P7TDd5LDSRL2NOBuTc+zriJH2pl8pYzvHIzqxtCaLjGxYaWN3w4Mq8Vb6UwmzsYlAZl/jMuugKdzoa6ggHHKZrl4dkKNTwCy72O2P+4pMe0icwS6+kkdDLj1UtVia1vh7rNT/Sry/jZ4LAMWK2m0n8R/QGova5w0cswDoB1L7mDvdGxWLsVexOMWghW7FP8VPLsw/99irAUaAdDf5GAKezWGviBDUz7YyswX2bQdgr3u8xtinHv8zfLRmHvZ/bh3CYrXw7hCzDs7M/ssdbO+OqkFyg3jT4GX1O6HHswPwi+zyv5Z4AlDsQp/PVC1Vhv6kDZ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
@@ -431,6 +431,12 @@ if ($ApplyUpdate) {
         Start-Sleep -Milliseconds 700
         [IO.File]::WriteAllBytes($target, $bytes)
         [IO.File]::WriteAllText("$target.sig", $sig.Trim())
+        # keep other programs off the port, like Setup-This-PC.bat does (needs administrator; without it nothing changes)
+        if ($Bind -eq 'Any') {
+            foreach ($proto in 'tcp', 'udp') {
+                try { & "$env:SystemRoot\System32\netsh.exe" int ipv4 add excludedportrange protocol=$proto startport=$Port numberofports=1 store=persistent | Out-Null } catch {}
+            }
+        }
         "OK:$newVer"
     } catch { "ERROR:$($_.Exception.Message)" }
     try { Remove-Item -LiteralPath $ApplyUpdate -Recurse -Force -ErrorAction SilentlyContinue } catch {}
@@ -2146,13 +2152,94 @@ $showEvent = New-Object Threading.EventWaitHandle($false, [Threading.EventResetM
 if (-not $isFirst) { [void]$showEvent.Set(); return }   # already running: just open its Send window
 
 $bindAddr = switch ($Bind) { 'Any' { [Net.IPAddress]::Any } 'Loopback' { [Net.IPAddress]::Loopback } default { [Net.IPAddress]::Parse($Bind) } }
-$Tcp = New-Object Net.Sockets.TcpListener($bindAddr, $Port)
-try { $Tcp.Start() } catch {
-    [void][System.Windows.MessageBox]::Show("$AppName could not start: port $Port is already in use on this PC.", $AppName, 'OK', 'Error')
-    return
+
+# The port is in the range Windows hands out to any program that goes online, so another program can be using it for a
+# while (setup reserves it, but older installs didn't). Then wait for it, and say who has it, instead of giving up.
+function Open-Ports {
+    try {
+        $script:Udp = New-Object Net.Sockets.UdpClient      # first, so no PC can connect before both are open
+        $script:Udp.Client.Bind((New-Object Net.IPEndPoint($bindAddr, $Port)))
+        $script:Tcp = New-Object Net.Sockets.TcpListener($bindAddr, $Port)
+        $script:Tcp.Start()
+        return $true
+    } catch {
+        $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }
+        $script:PortError = "$($x.SocketErrorCode)"
+    }
+    try { $script:Udp.Close() } catch {}
+    $false
 }
-$Udp = New-Object Net.Sockets.UdpClient
-$Udp.Client.Bind((New-Object Net.IPEndPoint($bindAddr, $Port)))
+
+# the program that has the port: 'user' = the messenger of another signed-in Windows user, 'windows' = blocked by Windows, '' = unknown
+function Get-PortUser {
+    $mySession = (Get-Process -Id $PID).SessionId
+    $ids = @(Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue) + @(Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue) |
+           ForEach-Object { $_.OwningProcess } | Where-Object { $_ -gt 0 -and $_ -ne $PID } | Select-Object -Unique
+    foreach ($id in $ids) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        if ($p.ProcessName -eq 'powershell' -and $p.SessionId -ne $mySession) { return 'user' }
+        $d = try { "$($p.Description)".Trim() } catch { '' }
+        return $(if ($d) { "$d ($($p.ProcessName))" } else { $p.ProcessName })
+    }
+    if ($script:PortError -eq 'AccessDenied') { 'windows' } else { '' }
+}
+
+function Get-WaitText {
+    $who = Get-PortUser
+    $why, $do = switch ($who) {
+        'user'    { 'Another Windows user is signed in on this PC and has it open.'; 'Sign that user out, or restart this PC.'; break }
+        'windows' { "Windows has blocked its network port ($Port)."; 'Restart this PC.'; break }
+        ''        { "Another program is using its network port ($Port)."; 'Restart this PC.'; break }
+        default   { "$who is using its network port ($Port)."; 'Close that program, or restart this PC.' }
+    }
+    $text = "$AppName can't open yet.`n`n$why`n$do`n`nIt opens by itself as soon as the port is free."
+    if ($who -ne 'user') { $text += "`nTo stop this from happening again, run tools\Repair-This-PC.bat from the kit." }
+    $text
+}
+
+function Show-WaitNote {
+    if ($script:WaitNote -and -not $script:WaitNote.IsDisposed) { $script:WaitNote.Close() }
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = $AppName; $f.Icon = $TrayIcon; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'
+    $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    $f.AutoSize = $true; $f.AutoSizeMode = 'GrowAndShrink'; $f.Padding = New-Object System.Windows.Forms.Padding(16)
+    $box = New-Object System.Windows.Forms.FlowLayoutPanel
+    $box.FlowDirection = 'TopDown'; $box.AutoSize = $true; $box.AutoSizeMode = 'GrowAndShrink'; $box.WrapContents = $false; $box.Dock = 'Fill'
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true; $l.MaximumSize = New-Object System.Drawing.Size(460, 0); $l.Text = Get-WaitText
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'; $ok.AutoSize = $true; $ok.Anchor = 'Right'; $ok.Margin = New-Object System.Windows.Forms.Padding(3, 14, 3, 3)
+    $ok.Add_Click({ $script:WaitNote.Close() })
+    $box.Controls.Add($l); $box.Controls.Add($ok); $f.Controls.Add($box); $f.AcceptButton = $ok
+    $script:WaitNote = $f
+    $f.Show(); $f.Activate()
+}
+
+if (-not (Open-Ports)) {
+    $script:StopWaiting = $false
+    $waitTray = New-Object System.Windows.Forms.NotifyIcon
+    $waitTray.Icon = $TrayIcon
+    $waitTray.Text = "$AppName - waiting for its network port"
+    $waitTray.ContextMenuStrip = New-Object System.Windows.Forms.ContextMenuStrip
+    [void]$waitTray.ContextMenuStrip.Items.Add('Why is it waiting?', $null, { Show-WaitNote })
+    [void]$waitTray.ContextMenuStrip.Items.Add('Exit', $null, { $script:StopWaiting = $true })
+    $waitTray.Visible = $true
+    $noteAt  = (Get-Date).AddSeconds($(if ($Show) { 3 } else { 20 }))     # often it is free again within seconds
+    $nextTry = (Get-Date).AddSeconds(1)
+    $opened  = $false
+    while (-not $opened -and -not $script:StopWaiting) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 100
+        if ($showEvent.WaitOne(0)) { $Show = $true; $noteAt = Get-Date }  # the shortcut was clicked: say why nothing opens
+        if ($noteAt -and (Get-Date) -ge $noteAt) { $noteAt = $null; Show-WaitNote }
+        if ((Get-Date) -ge $nextTry) { $opened = Open-Ports; $nextTry = (Get-Date).AddSeconds(2) }
+    }
+    if ($script:WaitNote -and -not $script:WaitNote.IsDisposed) { $script:WaitNote.Close() }
+    $waitTray.Visible = $false; $waitTray.Dispose()
+    if (-not $opened) { $mutex.ReleaseMutex(); return }
+}
 $Udp.EnableBroadcast = $true
 try { [void]$Udp.Client.IOControl(-1744830452, [byte[]](0, 0, 0, 0), $null) } catch {}   # ignore ICMP 'port unreachable' resets
 

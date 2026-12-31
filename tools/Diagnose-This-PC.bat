@@ -60,6 +60,42 @@ function Get-LinkState([string]$File) {
     try { if (-not (New-Object -ComObject WScript.Shell).CreateShortcut($File).TargetPath) { return 'EMPTY' } } catch {}
     'ok'
 }
+# The port is in the range Windows hands out to any program that goes online, and then the messenger can't start.
+# Reserving it keeps other programs off it; the messenger can still open it. Only works while nothing is using the port.
+$Netsh = "$env:SystemRoot\System32\netsh.exe"
+function Test-PortReserved {
+    foreach ($proto in 'tcp', 'udp') {
+        $hit = & $Netsh int ipv4 show excludedportrange protocol=$proto |
+               Where-Object { $_ -match '^\s*(\d+)\s+(\d+)\s+\*' -and [int]$Matches[1] -le $Port -and [int]$Matches[2] -ge $Port }
+        if (-not $hit) { return $false }
+    }
+    $true
+}
+# '' when the port is free (or the messenger has it), otherwise what is using it
+function Get-PortUser {
+    $why = ''
+    try {
+        $u = New-Object Net.Sockets.UdpClient; $u.Client.Bind((New-Object Net.IPEndPoint([Net.IPAddress]::Any, $Port)))
+        $t = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, $Port); $t.Start(); $t.Stop()
+    } catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; $why = "$($x.SocketErrorCode)" } finally { $u.Close() }
+    if (-not $why) { return '' }
+    $ids = @(Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue) + @(Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue) |
+           ForEach-Object { $_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique
+    $names = foreach ($id in $ids) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        if ($p.ProcessName -eq 'powershell') {
+            $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue).CommandLine
+            if ($cl -like '*OfficeMessenger.ps1*' -and $p.SessionId -eq (Get-Process -Id $PID).SessionId) { continue }
+            if ($p.SessionId -ne (Get-Process -Id $PID).SessionId) { 'another Windows user who is signed in on this PC'; continue }
+        }
+        $d = try { "$($p.Description)".Trim() } catch { '' }
+        if ($d) { "$d ($($p.ProcessName))" } else { $p.ProcessName }
+    }
+    if ($names) { return (@($names) -join ', ') }
+    if ($ids) { return '' }
+    if ($why -eq 'AccessDenied') { 'Windows itself' } else { 'an unknown program' }
+}
 function Get-Listener { Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
 function Wait-Listener([int]$Seconds, $Process) {
     $until = (Get-Date).AddSeconds($Seconds)
@@ -143,6 +179,10 @@ Try-Say {
     if (-not $rules) { Say 'Firewall rules: MISSING' 'Red' }
     foreach ($r in $rules) { Say "Firewall rule: $($r.DisplayName)  enabled=$($r.Enabled)  $($r.Action)  $($r.Profile)" }
 }
+Try-Say {
+    if (Test-PortReserved) { Say "Port $Port`: reserved for the messenger" }
+    else { Say "Port $Port`: NOT reserved, so another program can take it. Run tools\Repair-This-PC.bat to reserve it." 'Yellow' }
+}
 
 Head 'Security software'
 Try-Say {
@@ -173,8 +213,13 @@ if (-not (Test-Path -LiteralPath $App)) {
 } elseif ($l = Get-Listener) {
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($l.OwningProcess)" -ErrorAction SilentlyContinue
     if ($owner.CommandLine -like '*OfficeMessenger.ps1*') { Say "RESULT: the messenger IS running (since $($owner.CreationDate)). If others can't see this PC, it is the network or a firewall." 'Green'
+        if (-not (Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $l.OwningProcess })) {
+            Say "But it can't find other PCs: port $Port (UDP) is used by $(if ($who = Get-PortUser) { $who } else { 'another program' }). Run Update-Messenger.bat, or restart this PC." 'Red' }
         if ($badLinks) { Say "But it will not start again by itself. Broken shortcuts: $($badLinks -join ', '). $avHelp" 'Red' } }
     else { Say "RESULT: port $Port is used by another program or another Windows user: $($owner.Name) (process $($l.OwningProcess))" 'Red' }
+} elseif ($who = Get-PortUser) {
+    Say "RESULT: the messenger can't open because its network port $Port is used by $who." 'Red'
+    Say 'Close that program (or sign that user out), or restart this PC. Then run tools\Repair-This-PC.bat so it does not happen again.' 'Red'
 } else {
     try {
         $p = Start-Direct
@@ -194,9 +239,13 @@ if (-not (Test-Path -LiteralPath $App)) {
                 Say "RESULT: the program works, but $why $avHelp $(if ($up) { 'It is running now, until this PC is restarted.' })" 'Red'
             }
         } else {
-            $dialog = @(Get-DialogText $p.Id) -join ' '
+            # a copy that is already open but stuck (for example on its error message) makes a new one close right away
+            $stuck  = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.ProcessId -ne $p.Id -and $_.CommandLine -like "*-File*$App*" } | ForEach-Object { $_.ProcessId })
+            $dialog = @(foreach ($id in @($p.Id) + $stuck) { Get-DialogText $id }) -join ' '
             $err = "$(Get-Content -LiteralPath $script:ErrFile -Raw -ErrorAction SilentlyContinue)".Trim()
             Say "RESULT: the messenger does not start. $(if ($p.HasExited) { "It closed by itself (exit code $($p.ExitCode))." } else { 'It hangs without opening its port.' })" 'Red'
+            if ($p.HasExited -and $stuck) { Say 'Another copy is already open but not working. Click OK on its message (it can be behind other windows), or restart this PC.' 'Red' }
             if ($dialog) { Say "Message on the screen: $dialog" 'Red' }
             if ($err)    { Say "Error: $err" 'Red' }
         }

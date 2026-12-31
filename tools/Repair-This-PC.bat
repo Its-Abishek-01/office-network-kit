@@ -1,7 +1,7 @@
 @echo off
 :: Office Messenger does not open on this PC any more? Double-click this.
-:: It puts back missing or empty shortcuts (Startup, Desktop, Start menu) and firewall rules, then starts the
-:: messenger. Asks for administrator permission only if something has to be repaired. Keeps name, photo and office key.
+:: It puts back missing or empty shortcuts (Startup, Desktop, Start menu) and firewall rules, reserves the messenger's
+:: network port so no other program can take it, then starts the messenger. Asks for administrator permission only if something has to be repaired. Keeps name, photo and office key.
 :: Full paths, so it also works on PCs whose PATH is missing the PowerShell folder
 set "PSEXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "SELF_BAT=%~f0"
@@ -41,6 +41,52 @@ function Test-Firewall {
     $good = @(Get-NetFirewallRule -DisplayName 'Office Messenger*' -ErrorAction SilentlyContinue |
               Where-Object { "$($_.Enabled)" -eq 'True' -and "$($_.Action)" -eq 'Allow' } | ForEach-Object { $_.DisplayName })
     $good -contains 'Office Messenger (TCP)' -and $good -contains 'Office Messenger (UDP)'
+}
+# The port is in the range Windows hands out to any program that goes online, and then the messenger can't start.
+# Reserving it keeps other programs off it; the messenger can still open it. Only works while nothing is using the port.
+$Netsh = "$env:SystemRoot\System32\netsh.exe"
+function Test-PortReserved {
+    foreach ($proto in 'tcp', 'udp') {
+        $hit = & $Netsh int ipv4 show excludedportrange protocol=$proto |
+               Where-Object { $_ -match '^\s*(\d+)\s+(\d+)\s+\*' -and [int]$Matches[1] -le $Port -and [int]$Matches[2] -ge $Port }
+        if (-not $hit) { return $false }
+    }
+    $true
+}
+function Set-PortReserved {
+    foreach ($try in 1..5) {
+        if (Test-PortReserved) { return $true }
+        if ($try -gt 1) { Start-Sleep -Seconds 1 }
+        foreach ($proto in 'tcp', 'udp') {
+            & $Netsh int ipv4 add excludedportrange protocol=$proto startport=$Port numberofports=1 store=persistent | Out-Null
+        }
+    }
+    Test-PortReserved
+}
+# '' when the port is free (or the messenger has it), otherwise what is using it
+function Get-PortUser {
+    $why = ''
+    try {
+        $u = New-Object Net.Sockets.UdpClient; $u.Client.Bind((New-Object Net.IPEndPoint([Net.IPAddress]::Any, $Port)))
+        $t = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, $Port); $t.Start(); $t.Stop()
+    } catch { $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }; $why = "$($x.SocketErrorCode)" } finally { $u.Close() }
+    if (-not $why) { return '' }
+    $ids = @(Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue) + @(Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue) |
+           ForEach-Object { $_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique
+    $names = foreach ($id in $ids) {
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        if ($p.ProcessName -eq 'powershell') {
+            $cl = (Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue).CommandLine
+            if ($cl -like '*OfficeMessenger.ps1*' -and $p.SessionId -eq (Get-Process -Id $PID).SessionId) { continue }
+            if ($p.SessionId -ne (Get-Process -Id $PID).SessionId) { 'another Windows user who is signed in on this PC'; continue }
+        }
+        $d = try { "$($p.Description)".Trim() } catch { '' }
+        if ($d) { "$d ($($p.ProcessName))" } else { $p.ProcessName }
+    }
+    if ($names) { return (@($names) -join ', ') }
+    if ($ids) { return '' }
+    if ($why -eq 'AccessDenied') { 'Windows itself' } else { 'an unknown program' }
 }
 function Test-Running { [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
 function Wait-Running([int]$Seconds) {
@@ -86,6 +132,14 @@ if ($env:OM_MODE -eq 'fix') {
             Ok 'Firewall rules created (office network only)'
         } catch { Fail "Firewall rules: $($_.Exception.Message)" }
     }
+    if (-not (Test-PortReserved)) {
+        # only possible while the port is free, so stop the messenger (it is started again afterwards)
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*$App*" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 700
+        if (Set-PortReserved) { Ok "Port $Port reserved" } else { Fail "Port $Port could not be reserved" }
+    }
     exit 0
 }
 
@@ -100,10 +154,12 @@ if ($errs.Count) { Fail 'The program file is damaged. Run Update-Messenger.bat t
 
 $bad = @(Get-BadLinks)
 $fw  = Test-Firewall
-if (-not $bad.Count -and $fw) { Ok 'Shortcuts and firewall rules are fine' }
+$res = Test-PortReserved
+if (-not $bad.Count -and $fw -and $res) { Ok 'Shortcuts, firewall rules and network port are fine' }
 else {
     if ($bad.Count) { Warn "Missing or broken shortcuts: $($bad -join ', ')" }
     if (-not $fw)   { Warn 'Firewall rules are missing or turned off' }
+    if (-not $res)  { Warn "Port $Port is not reserved for the messenger yet, so another program could take it" }
     Write-Host '  Windows asks for permission now - click Yes.'
     $allowed = $true
     try { Start-Process -FilePath $env:SELF_BAT -ArgumentList '/fix' -Verb RunAs -Wait -ErrorAction Stop } catch { $allowed = $false }
@@ -121,6 +177,14 @@ else {
             Fail "Look in its blocked / quarantine list, allow $Dst, then run this again."
         }
         if (-not $fw) { if (Test-Firewall) { Ok 'Firewall rules repaired' } else { Fail 'Firewall rules could not be repaired. Run Setup-This-PC.bat.' } }
+        if (-not $res) {
+            if (Test-PortReserved) { Ok "Port $Port is reserved now, so no other program can take it" }
+            else {
+                $who = Get-PortUser
+                Fail "Port $Port could not be reserved$(if ($who) { ": it is used by $who" })."
+                Fail 'Restart this PC, then run this again before opening other programs.'
+            }
+        }
     }
 }
 
@@ -131,6 +195,11 @@ else {
     if ($viaLink) { Start-Process "$env:SystemRoot\explorer.exe" -ArgumentList "`"$($Links['Desktop'])`"" }
     if (-not ($viaLink -and (Wait-Running 15))) { Start-Process $PS -ArgumentList $PsArgs -WindowStyle Hidden }
     if (Wait-Running 20) { Ok 'Office Messenger started - look for the blue chat icon near the clock' }
+    elseif ($who = Get-PortUser) {
+        Fail "Office Messenger can't open yet: its network port $Port is used by $who."
+        Fail 'Close that program (or sign that user out), or restart this PC. The messenger opens by itself as soon as the port is free.'
+        exit 1
+    }
     else { Fail 'Office Messenger does not start. Run tools\Diagnose-This-PC.bat to see why.'; exit 1 }
 }
 if (-not (Test-Link $Links['Startup'])) { Warn 'It will NOT open by itself after a restart until the Startup shortcut is allowed.' }

@@ -30,7 +30,8 @@ CHECK THE WHOLE OFFICE
 IF THE MESSENGER DOES NOT WORK ON ONE PC
   Double-click  tools\Diagnose-This-PC.bat  on that PC (no admin needed).
   It shows the real reason and saves a report in the kit's reports folder.
-  To put back missing shortcuts and firewall rules, double-click
+  To put back missing shortcuts and firewall rules, and to reserve the
+  messenger's network port, double-click
   tools\Repair-This-PC.bat  and click Yes if Windows asks.
 
 UPDATING TO A NEW VERSION
@@ -84,4 +85,7 @@ IF SOMETHING IS BLOCKED
   - Antivirus warning, "Unable to save shortcut", or a Desktop icon that does not
     open: allow C:\ProgramData\OfficeMessenger in the antivirus, then run
     tools\Repair-This-PC.bat.
+  - "Port 51515 is already in use" or "can't open yet": another program has the
+    messenger's port. Restart that PC, then run  Update-Messenger.bat  from this
+    kit on it once. That reserves the port, so it does not happen again.
   - Messenger shows "NOT delivered": that PC is off, asleep, or no one is signed in.

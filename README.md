@@ -42,7 +42,7 @@ A manager sends *"Please come to my desk"*. The message pops up on top of everyt
 - Saves a report in the kit's `reports` folder (never contains the office key); no admin rights needed, changes no settings
 
 **Repair one PC** (`tools\Repair-This-PC.bat`)
-- Puts back missing or empty shortcuts and firewall rules, then starts the messenger; asks for permission only if something has to be repaired
+- Puts back missing or empty shortcuts and firewall rules, reserves the messenger's network port, then starts the messenger; asks for permission only if something has to be repaired
 - Tells you when an antivirus keeps removing the shortcuts, and which one is turned on
 
 | Send window | My profile | Urgent message | Reply |
@@ -89,7 +89,7 @@ To send a message, click the blue chat icon near the clock (or the *Office Messe
 ```
 Setup-This-PC.bat            run once on each PC (as admin)
  ├─ Part 1: network sharing  Private network profile, firewall rule groups, discovery services
- └─ Part 2: messenger        copy to C:\ProgramData\OfficeMessenger, firewall rule, shortcuts
+ └─ Part 2: messenger        copy to C:\ProgramData\OfficeMessenger, firewall rule, reserved port, shortcuts
 
 OfficeMessenger.ps1          runs in the tray for the signed-in user (no console window)
  ├─ who is online            UDP broadcast on port 51515 ("hello?" / "hello" every 60 s / "bye")
@@ -115,6 +115,7 @@ OfficeMessenger.ps1          runs in the tray for the signed-in user (no console
 - **Updates are signed** with the publisher's private key, which never leaves the publisher's PC. The installed program checks the signature itself, as administrator, right before replacing the file, so neither a compromised GitHub account nor an office PC can push a fake update.
 - **Setup** is a `.bat` file so it can be double-clicked. It asks Windows for admin rights, then runs the PowerShell code embedded below its `#PSSTART` marker.
 - The **firewall rule** for the messenger only allows port 51515, only for `powershell.exe`, only from the **local subnet** and only on **Private** networks.
+- **Port 51515 is reserved** on each PC (`netsh int ipv4 add excludedportrange`), because it lies in the range Windows hands out to any program that goes online. If it is busy anyway, the messenger waits for it and opens by itself.
 - The messenger runs as the **signed-in user**, not as administrator, through `conhost.exe --headless` so no console window appears.
 
 | Location | What |
@@ -169,7 +170,7 @@ Please read this before using it in your office.
 
 ## Troubleshooting
 
-Run **`tools\Check-Office.bat`** first: it shows the state of every PC. If one PC is the problem, run **`tools\Diagnose-This-PC.bat`** on that PC to see why, or **`tools\Repair-This-PC.bat`** to put back missing shortcuts and firewall rules.
+Run **`tools\Check-Office.bat`** first: it shows the state of every PC. If one PC is the problem, run **`tools\Diagnose-This-PC.bat`** on that PC to see why, or **`tools\Repair-This-PC.bat`** to put back missing shortcuts, firewall rules and the reserved port.
 
 | Problem | Fix |
 |---|---|
@@ -184,7 +185,7 @@ Run **`tools\Check-Office.bat`** first: it shows the state of every PC. If one P
 | Two PCs can't message each other | They were set up with **different office keys** (Check-Office shows *DIFFERENT KEY*). From v1.5.0: on the PC that should join, click **Join office** and type the code from **Add a PC to this office** on a working PC. Older versions: copy the same `messenger-key.txt` to both kits and re-run the setup. |
 | *"The update is not signed by the publisher"* | The downloaded file failed the signature check and was **not** installed. Use `Update-Messenger.bat` from an official release instead. |
 | *Update* says it couldn't download | No office PC with the newer version is on, and GitHub isn't reachable. Try later, or use `Update-Messenger.bat`. |
-| Error about port 51515 | Another program uses that port. Change `$Port` in `Setup-This-PC.bat`, `Update-Messenger.bat`, `OfficeMessenger.ps1` and `Check-Office.bat`. |
+| *"port 51515 is already in use"* or *"can't open yet"* | Another program, or another signed-in Windows user, has the messenger's port. Restart that PC, then run `Update-Messenger.bat` from v1.5.3 or later (or `tools\Repair-This-PC.bat`) on it once: this reserves the port so it doesn't happen again. |
 
 ## Publishing your own builds
 

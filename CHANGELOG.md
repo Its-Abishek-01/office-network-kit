@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.5.3
+
+Compatible with v1.0 - v1.5: PCs can be updated one at a time and keep messaging each other.
+
+**To get the whole fix on a PC, run `Update-Messenger.bat` (or `tools\Repair-This-PC.bat`) from this kit on it once.** The Update button in the messenger brings the waiting and the clearer message, but reserving the port needs one of these two.
+
+### Fixed
+- **"Office Messenger could not start: port 51515 is already in use on this PC."** Windows can hand that port to any program that goes online, for example a browser, and then the messenger gave up.
+  - Setup, update and repair now **reserve the port** for the messenger, so Windows no longer gives it to other programs. Uninstalling gives it back.
+  - If the port is busy anyway, the messenger **waits and opens by itself** as soon as it is free.
+  - Clicking the shortcut meanwhile shows **which program has the port**, or that another Windows user is signed in, and what to do.
+- **A PC that was running but saw nobody online** because another program had only the UDP half of the port. The messenger now waits for both halves.
+
+### Changed
+- `tools\Diagnose-This-PC.bat` names the program that has the port, shows whether the port is reserved, and recognises a copy that is stuck behind its own error message.
+- `tools\Repair-This-PC.bat` also reserves the port. It briefly closes a running messenger to do that, and starts it again.
+
 ## v1.5.2
 
 Compatible with v1.0 - v1.5: PCs can be updated one at a time and keep messaging each other. The messenger itself works the same as v1.5.0.
